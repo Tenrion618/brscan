@@ -1096,6 +1096,10 @@ int main(int argc, char **argv) {
     // the three alignment bytes belong to stage1, stage2 is all that follows
     stage1_len = payload_len - (off_t)sizeof STAGE2;
     if (argc > at + 3) stage1_len = atoll(argv[at + 3]);
+    if (stage1_len <= 0 || stage1_len >= payload_len) {
+        fprintf(stderr, "payload too short or bad stage1 boundary\n");
+        return 1;
+    }
     if (posix_fadvise(payload_fd, 0, payload_len, POSIX_FADV_WILLNEED))
         logf_("cache warmup skipped\n");
 
