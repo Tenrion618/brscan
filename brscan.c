@@ -84,6 +84,8 @@ static __thread int epfd;
 static __thread struct client *clients[MAXCONN];
 static __thread int nclients;
 static unsigned long nprobes, nvuln, nother, live_conns;
+// global totals, /stats has to report the process and not a single worker
+static unsigned long tot_probes, tot_vuln, tot_other;
 
 struct seen {
     uint64_t key;
@@ -392,7 +394,9 @@ static void route(struct client *c, const char *req, size_t len) {
         char b[192];
         int n = snprintf(b, sizeof b,
             "{\"probes\":%lu,\"vuln\":%lu,\"other\":%lu,\"conns\":%lu}\n",
-            nprobes, nvuln, nother,
+            __atomic_load_n(&tot_probes, __ATOMIC_RELAXED),
+            __atomic_load_n(&tot_vuln, __ATOMIC_RELAXED),
+            __atomic_load_n(&tot_other, __ATOMIC_RELAXED),
             __atomic_load_n(&live_conns, __ATOMIC_RELAXED));
         queue_reply(c, "200 OK", "application/json", b, (size_t)n, 0);
         return;
@@ -509,6 +513,12 @@ static void *serve_loop(void *arg) {
                     nc->slot = nclients;
                     clients[nclients++] = nc;
                     __atomic_fetch_add(&live_conns, 1, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&tot_probes,
+                        __atomic_load_n(&nprobes, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&tot_vuln,
+                        __atomic_load_n(&nvuln, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&tot_other,
+                        __atomic_load_n(&nother, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     struct epoll_event ne = { .events = EPOLLIN, .data.ptr = nc };
                     epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ne);
                 }
@@ -640,6 +650,12 @@ static void drop(struct client *c) {
         clients[idx] = last;
         last->slot = idx;
     }
+    __atomic_fetch_add(&tot_probes,
+        __atomic_load_n(&nprobes, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tot_vuln,
+        __atomic_load_n(&nvuln, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tot_other,
+        __atomic_load_n(&nother, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_fetch_sub(&live_conns, 1, __ATOMIC_RELAXED);
     close(c->fd);
     free(c);
