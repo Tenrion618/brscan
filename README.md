@@ -60,7 +60,8 @@ pointless.
 
 fetches and decodes with the local libbrotli. A patched build prints `5098` and
 `patched`, 1.2.0 dies inside the decoder, which the SIGSEGV handler reports
-before exiting 0.
+before exiting 0. Chunks are read by the length they announce, a socket read
+boundary would otherwise drop the trailing CRLF into brotli data.
 
 ## numbers
 
