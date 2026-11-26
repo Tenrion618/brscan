@@ -1009,16 +1009,18 @@ int check_url(const char *url) {
     while (!err) {
         if (chunked) {
             if (read_line(&h, line, sizeof line) < 0) break;
-            unsigned long size = strtoul(line, NULL, 16);
-            if (!size) break;
-            while (size && !err) {
-                size_t take = size < sizeof buf ? size : sizeof buf;
+            long size = strtol(line, NULL, 16);
+            if (size <= 0) break;
+            // by stated chunk length, not by socket read: a shortRead would
+            // otherwise put the trailing CRLF into brotli data
+            while (size > 0 && !err) {
+                size_t take = (size_t)size < sizeof buf ? (size_t)size : sizeof buf;
                 if (read_bytes(&h, buf, take)) {
                     err = -1;
                     break;
                 }
                 feed(st, buf, take, &total, &err);
-                size -= take;
+                size -= (long)take;
             }
             read_line(&h, line, sizeof line);
         } else if (clen >= 0) {
