@@ -75,6 +75,7 @@ struct client {
     size_t left;
     int part;
     int in_hold;
+    int tail_wait;
     int close_after;
     long until;
     long last_active;
@@ -435,8 +436,6 @@ static int step_body2(struct client *c) {
     int r = push_out(c);
     if (r != 0) return r;
     if (c->sent >= stage2_len) return 0;
-
-    watch(c, EPOLLOUT);
     return 1;
 }
 
@@ -454,9 +453,13 @@ static void flush_hold_queue(long now) {
         c->in_hold = 0;
 
         c->state = ST_BODY2;
-        c->sent = 0;
-        c->left = 0;
-        c->part = 0;
+        // a stage boundary restarts the tail, a tail pause resumes it
+        if (!c->tail_wait) {
+            c->sent = 0;
+            c->left = 0;
+            c->part = 0;
+        }
+        c->tail_wait = 0;
         c->last_active = now;
         watch(c, EPOLLOUT);
         changed = 1;
@@ -806,7 +809,11 @@ static void *serve_loop(void *arg) {
                 }
             } else if (c->state == ST_BODY2) {
                 int r = step_body2(c);
-                if (r == 0) {
+                if (r == 1) {
+                    c->tail_wait = 1;
+                    watch(c, 0);
+                    hold_enqueue(c, t + TAILMS);
+                } else if (r == 0) {
                     memcpy(c->out, "0\r\n\r\n", 5);
                     c->out_pos = 0;
                     c->out_len = 5;
@@ -1589,7 +1596,7 @@ int main(int argc, char **argv) {
         }
         if (posix_fadvise(payload_fd, 0, payload_len, POSIX_FADV_WILLNEED) != 0)
             logf_("warning: posix_fadvise failed\n");
-        stage1_len = payload_len - (off_t)sizeof STAGE2 - 3;
+        stage1_len = payload_len - (off_t)sizeof STAGE2;
     }
 
     stage2_len = payload_len - stage1_len;
