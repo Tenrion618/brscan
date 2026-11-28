@@ -45,8 +45,8 @@ is taken as the port. `-` builds the stream into a sealed memfd
 read into memory at startup anyway, memfd only removes the file from the picture.
 
 Workers share the port through `SO_REUSEPORT`, each with its own epoll, its own
-client pool and its own timerfd queue for the pauses. Per connection the cost is
-one struct from the pool and no allocator traffic. The body leaves through
+client pool and its own timerfd queue for the pauses. The pool grows in chunks of
+128 structs, so an idle worker costs nothing and the hot path never calls malloc. The body leaves through
 `sendfile()` from the page cache, so memory is one buffer for all connections.
 Descriptors are raised to `workers * 20000` when the limit allows, and a spare
 descriptor keeps the accept loop alive at `EMFILE`.
