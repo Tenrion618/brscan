@@ -143,7 +143,7 @@ child, so a vulnerable decoder takes the child with it and the parent reuses
 the slot. Verdicts are `vuln`, `patched`, `filtered` and `error`; `--resume`
 skips hosts already present in the jsonl. `--rate` is a global connect rate,
 not a per-slot one. Ranges expand in memory: a /16 is fine, a /8 is 16M targets
-and should be sharded.
+and should be sharded. Details in [docs/SCAN.md](docs/SCAN.md).
 
 ## numbers
 
@@ -200,8 +200,11 @@ response.
 - CISA KEV: https://www.cisa.gov/known-exploited-vulnerabilities-catalog
 - GitHub advisory: https://github.com/advisories/GHSA-9v8h-qqgm-4m35
 - upstream fix: https://github.com/google/brotli/commit/0ed4268a
-- Apple iOS 27.2.1: https://support.apple.com/en-us/149715
-- Apple macOS 26.7.3: https://support.apple.com/en-us/149719
+- Apple iOS/iPadOS 27.2.1: https://support.apple.com/en-us/149715
+- Apple iOS/iPadOS 26.7.3: https://support.apple.com/en-us/149716
+- Apple macOS Golden Gate 27.2.1: https://support.apple.com/en-us/149718
+- Apple macOS Tahoe 26.7.3: https://support.apple.com/en-us/149719
+- Apple macOS Sequoia 15.8.3: https://support.apple.com/en-us/149720
 - Node.js October 2026: https://nodejs.org/en/blog/vulnerability/october-2026-security-releases
 - Datadog: https://securitylabs.datadoghq.com/articles/node2shell-cve-2026-111497-nodejs-brotli-decoder/
 - Sysdig: https://www.sysdig.com/blog/node2shell-cve-2026-111497-detecting-the-node-js-brotli-rce

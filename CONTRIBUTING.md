@@ -33,3 +33,5 @@ Examples:
 - mention the libbrotli and kernel versions if the change is timing related
 - do not add a dependency for something the standard library can do
 - do not reformat unrelated code
+
+Русская версия: [CONTRIBUTING.ru.md](CONTRIBUTING.ru.md).

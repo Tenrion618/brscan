@@ -52,3 +52,5 @@ stack and exits without unwinding.
   of requests per second, not at tens of thousands.
 - `sendfile()` has no fallback. A filesystem that rejects it will not serve the
   payload; memfd is the safe default.
+
+Русская версия: [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md).

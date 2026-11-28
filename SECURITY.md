@@ -30,3 +30,5 @@ budget. A request of about a hundred bytes produces a 23 MB response. The
 built-in limits are a floor, not a substitute for an edge proxy. Keep `/stats`
 and `/report` private if the counters matter to you; client reports are
 unauthenticated by design.
+
+Русская версия: [SECURITY.ru.md](SECURITY.ru.md).

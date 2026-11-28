@@ -24,3 +24,5 @@
 
 First cut: payload builder, `serve`, `probe`, browser page, dedupe, timerfd
 pauses, `sendfile` from a sealed memfd.
+
+Русская версия: [CHANGELOG.ru.md](CHANGELOG.ru.md).

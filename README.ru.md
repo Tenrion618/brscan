@@ -141,7 +141,8 @@ SIGSEGV на альтернативном стеке сообщает, скол�
 ребёнка, а родитель переиспользует слот. Вердикты: `vuln`, `patched`,
 `filtered`, `error`; `--resume` пропускает хосты, уже записанные в jsonl.
 `--rate` — общий темп connect'ов, не на слот. Диапазоны разворачиваются в
-памяти: /16 нормально, /8 — это 16M целей, их надо шардить.
+памяти: /16 нормально, /8 — это 16M целей, их надо шардить. Подробности в
+[docs/SCAN.ru.md](docs/SCAN.ru.md).
 
 ## цифры
 
@@ -196,8 +197,11 @@ loopback, Intel Ultra 9 275HX, четыре воркера:
 - CISA KEV: https://www.cisa.gov/known-exploited-vulnerabilities-catalog
 - GitHub advisory: https://github.com/advisories/GHSA-9v8h-qqgm-4m35
 - upstream fix: https://github.com/google/brotli/commit/0ed4268a
-- Apple iOS 27.2.1: https://support.apple.com/en-us/149715
-- Apple macOS 26.7.3: https://support.apple.com/en-us/149719
+- Apple iOS/iPadOS 27.2.1: https://support.apple.com/en-us/149715
+- Apple iOS/iPadOS 26.7.3: https://support.apple.com/en-us/149716
+- Apple macOS Golden Gate 27.2.1: https://support.apple.com/en-us/149718
+- Apple macOS Tahoe 26.7.3: https://support.apple.com/en-us/149719
+- Apple macOS Sequoia 15.8.3: https://support.apple.com/en-us/149720
 - Node.js октябрь 2026: https://nodejs.org/en/blog/vulnerability/october-2026-security-releases
 - Datadog: https://securitylabs.datadoghq.com/articles/node2shell-cve-2026-111497-nodejs-brotli-decoder/
 - Sysdig: https://www.sysdig.com/blog/node2shell-cve-2026-111497-detecting-the-node-js-brotli-rce
@@ -209,7 +213,6 @@ loopback, Intel Ultra 9 275HX, четыре воркера:
 |---|---|
 | 2026-02-27 | фикс upstream `0ed4268a` |
 | 2026-10-21 | brotli 1.0.10, 1.1.1, 1.2.1 |
-
 | 2026-10-22 | опубликована CVE |
 | 2026-10-27 | добавлена в CISA KEV |
 | 2026-11-09 | Apple: iOS/iPadOS 27.2.1, 26.7.3 и macOS 27.2.1, 26.7.3, 15.8.3 |

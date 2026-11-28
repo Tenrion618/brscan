@@ -45,3 +45,5 @@ already checks the tail when the file has the default length.
 - total length is exactly 23068820
 - the stream is sent chunked; `Content-Length` breaks the trigger
 - stage1 is sent in one piece, then the pause, then 16 byte tail chunks
+
+Русская версия: [PAYLOAD.ru.md](PAYLOAD.ru.md).
