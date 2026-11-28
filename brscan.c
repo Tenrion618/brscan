@@ -51,7 +51,8 @@
 #define OUTBUF_SZ        2048
 #define VULNLEN          8391286
 // a patched decoder never gets past 5172 bytes, so anything above that already
-// means the switch was accepted
+// means the switch was accepted; the browser side stops pulling at EARLY
+#define EARLY            6000
 #define PATCHELEN        5200
 #define TAILMS           20
 #define ERR_BLOCK_SWITCH (-17)
@@ -549,7 +550,7 @@ static void route(struct client *c, const char *req, size_t len) {
     if (path_len == 7 && memcmp(target, "/report", 7) == 0) {
         const char *p = query_len >= 4 ? memmem(query, query_len, "len=", 4) : NULL;
         long n = p ? strtol(p + 4, NULL, 10) : 0;
-        if (n > VULNLEN / 2) __atomic_fetch_add(&nvuln, 1, __ATOMIC_RELAXED);
+        if (n > PATCHELEN) __atomic_fetch_add(&nvuln, 1, __ATOMIC_RELAXED);
         else __atomic_fetch_add(&nother, 1, __ATOMIC_RELAXED);
         logf_("%s VERDICT len=%ld ua=\"%.40s\"\n", c->ip, n, ua);
         queue_reply(c, "204 No Content", "text/plain", "", 0, 0);
@@ -571,7 +572,7 @@ static void route(struct client *c, const char *req, size_t len) {
     if (path_len == 10 && memcmp(target, "/brscan.js", 10) == 0) {
         static const char js[] =
             "(function(){\n"
-            "  var t0;\n"
+            "  var E = 6000, t0;\n"
             "  function send(q) { fetch('/report?' + q, {cache:'no-store'}).catch(function(){}); }\n"
             "  function run() {\n"
             "    t0 = Date.now();\n"
@@ -582,6 +583,7 @@ static void route(struct client *c, const char *req, size_t len) {
             "          return rd.read().then(function(res) {\n"
             "            if (res.done) return total;\n"
             "            total += res.value.byteLength;\n"
+            "            if (total > E) { rd.cancel(); return total; }\n"
             "            return pump();\n"
             "          });\n"
             "        }\n"
@@ -604,7 +606,7 @@ static void route(struct client *c, const char *req, size_t len) {
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<pre id=o style='font:13px ui-monospace;white-space:pre-wrap'>brscan</pre>\n"
             "<script>\n"
-            "var V = 8391286, o = document.getElementById('o');\n"
+            "var E = 6000, V = 8391286, o = document.getElementById('o');\n"
             "function say(s) { o.textContent += '\\n' + s; }\n"
             "var t0 = Date.now();\n"
             "fetch('/oob?force=1', {cache:'no-store'})\n"
@@ -614,14 +616,14 @@ static void route(struct client *c, const char *req, size_t len) {
             "      return rd.read().then(function(res) {\n"
             "        if (res.done) return total;\n"
             "        total += res.value.byteLength;\n"
-            "        if (total > 10000) { rd.cancel(); return total; }\n"
+            "        if (total > E) { rd.cancel(); return total; }\n"
             "        return pump();\n"
             "      });\n"
             "    }\n"
             "    return pump();\n"
             "  })\n"
             "  .then(function(len) {\n"
-            "    var bad = len > V / 2;\n"
+            "    var bad = len > 5200;\n"
             "    say('len=' + len + ' ' + (Date.now() - t0) + 'ms -> ' +\n"
             "        (bad ? 'vulnerable' : 'patched'));\n"
             "    fetch('/report?len=' + len, {cache:'no-store'});\n"
@@ -1545,22 +1547,9 @@ int main(int argc, char **argv) {
 
     int at = strcmp(argv[1], "serve") ? 1 : 2;
     // `brscan serve 8088` means port 8088, not a file called 8088
-    const char *path = "-";
-    int port = 8088;
-    int have_port = 0;
-    if (argc > at && strspn(argv[at], "0123456789") == strlen(argv[at])) {
-        port = atoi(argv[at]);
-        have_port = 1;
-        at++;
-    } else if (argc > at) {
-        path = argv[at];
-        at++;
-    }
-    if (!have_port && argc > at) {
-        port = atoi(argv[at]);
-        at++;
-    }
-    int nworkers = (argc > at) ? atoi(argv[at]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    const char *path = (argc > at) ? argv[at] : "-";
+    int port = (argc > at + 1) ? atoi(argv[at + 1]) : 8088;
+    int nworkers = (argc > at + 2) ? atoi(argv[at + 2]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
 
     if (port < 1 || port > 65535) {
         fprintf(stderr, "bad port: %d\n", port);
