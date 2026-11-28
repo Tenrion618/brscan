@@ -104,6 +104,9 @@ The server is not the bottleneck there, memory bandwidth and the uplink are.
   pause between the stages works.
 - fewer than 2^24 commands do not work either: at any other size the decoder
   never reaches the switch and fails silently, around 5 500 bytes.
+- the 20 ms pause in the tail has to stay longer than whatever coalesces the
+  stream: a proxy that glues segments for 10 ms still works, 15 ms already cuts
+  the leak at 5 119 bytes. That is the whole margin.
 - the body has to be split at a fixed offset: the 127 byte tail starts right
   after the stream, and the three alignment bytes in front of it belong to
   stage1. Shifting that boundary by even three bytes breaks the trigger, which is
