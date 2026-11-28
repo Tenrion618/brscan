@@ -41,6 +41,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "scan.h"
+
 #define MAXCONN          20000
 #define WINDOW           (1024 * 1024)  // per sendfile(); keep it a multiple of the socket buffer
 #define TAILSTEP         16
@@ -1526,7 +1528,8 @@ static void usage(void) {
         "brscan - CVE-2026-111497 detector\n\n"
         "  brscan gen <payload.bin>\n"
         "  brscan serve [payload.bin|-] [port] [workers]\n"
-        "  brscan probe <url>\n\n"
+        "  brscan probe <url>\n"
+        "  brscan scan <targets.txt> [-o out.jsonl] [-p port] [-c n] [--rate n] [--timeout s] [--resume]\n\n"
         "  '-' builds the stream in memory instead of reading a file\n");
 }
 
@@ -1549,6 +1552,7 @@ int main(int argc, char **argv) {
         }
         return check_url(argv[2]);
     }
+    if (!strcmp(argv[1], "scan")) return scan_main(argc - 1, argv + 1);
 
     int at = strcmp(argv[1], "serve") ? 1 : 2;
     // `brscan serve 8088` means port 8088, not a file called 8088
