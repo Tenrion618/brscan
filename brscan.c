@@ -1547,9 +1547,22 @@ int main(int argc, char **argv) {
 
     int at = strcmp(argv[1], "serve") ? 1 : 2;
     // `brscan serve 8088` means port 8088, not a file called 8088
-    const char *path = (argc > at) ? argv[at] : "-";
-    int port = (argc > at + 1) ? atoi(argv[at + 1]) : 8088;
-    int nworkers = (argc > at + 2) ? atoi(argv[at + 2]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    const char *path = "-";
+    int port = 8088;
+    int have_port = 0;
+    if (argc > at && strspn(argv[at], "0123456789") == strlen(argv[at])) {
+        port = atoi(argv[at]);
+        have_port = 1;
+        at++;
+    } else if (argc > at) {
+        path = argv[at];
+        at++;
+    }
+    if (!have_port && argc > at) {
+        port = atoi(argv[at]);
+        at++;
+    }
+    int nworkers = (argc > at) ? atoi(argv[at]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
 
     if (port < 1 || port > 65535) {
         fprintf(stderr, "bad port: %d\n", port);
