@@ -80,7 +80,7 @@ struct probe {
     char host[HOSTMAX];    // what the verdict line names
     char target[HOSTMAX];  // connect host, brackets stripped
     int port;
-    long t0;
+    int64_t t0;
     int outfd;
 };
 
@@ -92,10 +92,10 @@ static struct cfg cfg = { .conc = DEFCONC, .timeout = DEFTIMEOUT, .outfd = -1 };
 
 /* --------------------------------- utils --------------------------------- */
 
-static long nowms(void) {
+static int64_t nowms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static void say(const char *fmt, ...) {
@@ -307,7 +307,9 @@ static int add_range(const char *s) {
         hi = ntohl(b.s_addr);
         if (lo > hi) return -1;
     } else {
-        return -1;
+        struct in_addr a;
+        if (inet_pton(AF_INET, buf, &a) != 1) return -1;
+        lo = hi = ntohl(a.s_addr);
     }
     return add_src(SRC_RANGE, NULL, lo, hi, port);
 }
@@ -427,9 +429,10 @@ static struct probe *gp;                       // for the crash handler
 static long leaked;                            // bytes decoded, for the handler
 
 static void emit(const char *verdict, int rc, long len, int code) {
-    long ms = nowms() - gp->t0;
+    int64_t ms = nowms() - gp->t0;
     char line[HOSTMAX + 64], js[2 * URLMAX + 512], esc[2 * URLMAX];
-    int n = snprintf(line, sizeof line, "%s %s %ld\n", gp->host, verdict, ms);
+    int n = snprintf(line, sizeof line, "%s %s %lld\n", gp->host, verdict,
+                     (long long)ms);
     if (n > 0) full_write(1, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
 
     size_t o = 0;
@@ -440,8 +443,8 @@ static void emit(const char *verdict, int rc, long len, int code) {
     }
     esc[o] = 0;
     n = snprintf(js, sizeof js,
-        "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%ld,"
-        "\"len\":%ld,\"err\":%d}\n", gp->host, esc, verdict, ms, len, code);
+        "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%lld,"
+        "\"len\":%ld,\"err\":%d}\n", gp->host, esc, verdict, (long long)ms, len, code);
     if (n > 0 && gp->outfd > 0)
         full_write(gp->outfd, js, (size_t)n < sizeof js ? (size_t)n : sizeof js - 1);
     _exit(rc);
@@ -453,12 +456,13 @@ static void emit(const char *verdict, int rc, long len, int code) {
  */
 static void on_crash(int sig) {
     (void)sig;
+    if (leaked < 5000) emit("inconclusive", R_ERR, leaked, 0);
     emit("vuln", R_VULN, leaked, 0);
 }
 
-static int wait_ev(int fd, short ev, long dl) {
+static int wait_ev(int fd, short ev, int64_t dl) {
     for (;;) {
-        long left = dl - nowms();
+        int64_t left = dl - nowms();
         if (left <= 0) return -1;
         struct pollfd p = { .fd = fd, .events = ev };
         int r = poll(&p, 1, (int)left);
@@ -468,7 +472,7 @@ static int wait_ev(int fd, short ev, long dl) {
     }
 }
 
-static int dial(const char *host, int port, long dl) {
+static int dial(const char *host, int port, int64_t dl) {
     char ps[8];
     snprintf(ps, sizeof ps, "%d", port);
 
@@ -500,7 +504,7 @@ struct in {
     int fd;
     unsigned char buf[65536];
     size_t pos, len;
-    long dl;
+    int64_t dl;
 };
 
 // 0 - data, 1 - eof, -1 - timeout or error. Every read pushes the deadline.
@@ -636,14 +640,14 @@ static void child_main(void) {
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_handler = on_crash;
-    act.sa_flags = SA_ONSTACK | SA_NODEFER;
+    act.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
     sigaction(SIGSEGV, &act, NULL);
     sigaction(SIGBUS, &act, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     struct verdict v = { 0, 0, 0 };
     BrotliDecoderState *st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-    if (!st) return emit("error", R_ERR, 0, 0);
+    if (!st) { emit("error", R_ERR, 0, 0); return; }
 
     char url[URLMAX], path[URLMAX], req[REQMAX];
     snprintf(url, sizeof url, "%s", gp->url);
@@ -740,21 +744,22 @@ int scan_main(int argc, char **argv) {
     const char *list = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "--out") || !strcmp(a, "--conc") ||
+        if (!strcmp(a, "--out") || !strcmp(a, "-o") ||
+            !strcmp(a, "--conc") || !strcmp(a, "-c") ||
             !strcmp(a, "--rate") || !strcmp(a, "--timeout")) {
             if (i + 1 >= argc) {
                 say("%s needs a value\n", a);
                 return 2;
             }
             const char *val = argv[++i];
-            if (!strcmp(a, "--out")) cfg.out = val;
-            else if (!strcmp(a, "--conc")) cfg.conc = atoi(val);
+            if (!strcmp(a, "--out") || !strcmp(a, "-o")) cfg.out = val;
+            else if (!strcmp(a, "--conc") || !strcmp(a, "-c")) cfg.conc = atoi(val);
             else if (!strcmp(a, "--rate")) cfg.rate = atoi(val);
             else cfg.timeout = atoi(val);
         } else if (!strcmp(a, "--resume")) {
             cfg.resume = 1;
         } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            say("scan <list> [--out f] [--resume] [--rate n] [--conc n] [--timeout s]\n");
+            say("scan <list> [-o f] [--resume] [--rate n] [-c n] [--timeout s]\n");
             return 0;
         } else if (a[0] == '-') {
             say("unknown option %s\n", a);
@@ -767,7 +772,7 @@ int scan_main(int argc, char **argv) {
         }
     }
     if (!list) {
-        say("scan <list> [--out f] [--resume] [--rate n] [--conc n]\n");
+        say("scan <list> [-o f] [--resume] [--rate n] [-c n]\n");
         return 2;
     }
     if (cfg.conc < 1) cfg.conc = 1;
@@ -827,8 +832,8 @@ int scan_main(int argc, char **argv) {
     if (nloaded) say("resume: %llu lines already in %s\n",
                      (unsigned long long)nloaded, cfg.out);
 
-    long t_start = nowms(), t_report = t_start, t_refill = t_start;
-    long win_start = t_start, win_n = 0;
+    int64_t t_start = nowms(), t_report = t_start, t_refill = t_start;
+    int64_t win_start = t_start, win_n = 0;
     double budget = 0;
 
     while ((!stopping && nextidx < total) || nlive) {
@@ -849,7 +854,7 @@ int scan_main(int argc, char **argv) {
         if (fatal) stopping = 1;
         long nap = TICK;
         while (!stopping && nlive < cfg.conc && nextidx < total) {
-            long t = nowms();
+            int64_t t = nowms();
             if (cfg.rate) {
                 budget += (double)(t - t_refill) * (double)cfg.rate / 1000.0;
                 if (budget > (double)cfg.conc) budget = (double)cfg.conc;
@@ -877,7 +882,7 @@ int scan_main(int argc, char **argv) {
             }
         }
 
-        long t = nowms();
+        int64_t t = nowms();
         if (t - t_report >= REPORTMS) {
             t_report = t;
             double pps = (double)win_n * 1000.0 / (double)(t - win_start);
@@ -894,7 +899,7 @@ int scan_main(int argc, char **argv) {
         if (sigtimedwait(&set, NULL, &ts) == SIGINT) stopping = 1;
     }
 
-    long ms = nowms() - t_start;
+    int64_t ms = nowms() - t_start;
     double pps = ms > 0 ? (double)done * 1000.0 / (double)ms : 0;
     if (nskip) say("resume: %llu targets skipped\n", (unsigned long long)nskip);
     say("%llu targets, %llu vuln, %llu patched, %llu err, %lld ms, %.1f/s%s\n",

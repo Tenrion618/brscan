@@ -1,0 +1,15 @@
+brscan
+Copyright (c) 2026 Tenrion618
+
+The payload generator and the stage2 trigger are derived from
+MchinaMd57764/CVE-2026-111497-PoC:
+
+    Copyright (c) 2026
+    MIT License
+    https://github.com/MchinaMd57764/CVE-2026-111497-PoC
+
+The stage1 and stage2 bytes are reproduced byte for byte; the generator was
+rewritten to build the stream in memory and to share the code with the server.
+
+This product includes software developed by the Brotli project
+(https://github.com/google/brotli), MIT License, Copyright (c) 2009 Google Inc.

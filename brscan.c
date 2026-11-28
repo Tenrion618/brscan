@@ -12,15 +12,19 @@
  *   brscan probe http://host:port/oob?force=1
  *
  * server routes: /oob /report /brscan.js /stats
+ *
+ * payload generator derived from MchinaMd57764/CVE-2026-111497-PoC (MIT).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <brotli/decode.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -43,7 +47,9 @@
 
 #include "scan.h"
 
+#ifndef MAXCONN
 #define MAXCONN          20000
+#endif
 #define WINDOW           (1024 * 1024)  // per sendfile(); keep it a multiple of the socket buffer
 #define TAILSTEP         16
 #define HOLDMS           40
@@ -56,8 +62,14 @@
 // means the switch was accepted; the browser side stops pulling at EARLY
 #define EARLY            6000
 #define PATCHELEN        5200
+// 1.2.0 dies around 5119 bytes, so a crash below this is some other bug
+#define CRASH_MIN        5000
 #define TAILMS           20
 #define ERR_BLOCK_SWITCH (-17)
+#define DEFAULT_PAYLOAD_LEN 23068820
+#define PROBE_TIMEOUT_MS 30000
+#define MAX_OUTPUT       (16u * 1024 * 1024)
+#define BRSCAN_VERSION   "0.2.0"
 
 enum {
     ST_FREE = 0,
@@ -80,8 +92,8 @@ struct client {
     int in_hold;
     int tail_wait;
     int close_after;
-    long until;
-    long last_active;
+    int64_t until;
+    int64_t last_active;
     struct client *hold_prev;
     struct client *hold_next;
     struct client *free_next;
@@ -113,10 +125,25 @@ static __thread struct client *hold_tail;
 
 static int tag_listen, tag_timer;
 
-static long nowms(void) {
+static int trust_proxy;
+static const char *bind_addr = "::";
+static int64_t probe_deadline;
+static int probe_timeout_ms = PROBE_TIMEOUT_MS;
+static int probe_timed_out;
+
+static int64_t nowms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int probe_ms_left(void) {
+    int64_t left = probe_deadline - nowms();
+    if (left <= 0) {
+        probe_timed_out = 1;
+        return 0;
+    }
+    return left > INT_MAX ? INT_MAX : (int)left;
 }
 
 static void logf_(const char *fmt, ...) {
@@ -144,7 +171,7 @@ static uint64_t hashstr(const char *s) {
 
 struct seen {
     uint64_t key;
-    long when;
+    int64_t when;
 };
 
 static struct seen *seentab;
@@ -159,7 +186,7 @@ static uint64_t make_seen_key(const char *ip, const char *ua) {
 }
 
 static int seen_check_and_mark(uint64_t key) {
-    long now = nowms() / 1000;
+    int64_t now = nowms() / 1000;
     size_t free_idx = (size_t)-1;
 
     pthread_mutex_lock(&seenlock);
@@ -192,6 +219,43 @@ static int seen_check_and_mark(uint64_t key) {
     return 0;
 }
 
+/* ------------------------------- rate limit ------------------------------ */
+
+#define RL_SLOTS 4096
+
+struct rl {
+    uint64_t key;
+    int64_t start;
+    int count;
+};
+
+static struct rl rltab[RL_SLOTS];
+static pthread_mutex_t rllock = PTHREAD_MUTEX_INITIALIZER;
+
+static int rate_allow(const char *ip, int bucket, int max, int64_t window_ms) {
+    // local tests and a local probe should not fight the public limits
+    if (!strcmp(ip, "127.0.0.1") || !strcmp(ip, "::1") ||
+        !strcmp(ip, "::ffff:127.0.0.1"))
+        return 1;
+
+    uint64_t key = hashstr(ip) ^ ((uint64_t)bucket * 0x9e3779b97f4a7c15ULL);
+    int64_t now = nowms();
+    struct rl *r = &rltab[key & (RL_SLOTS - 1)];
+
+    pthread_mutex_lock(&rllock);
+    if (r->key != key || now - r->start >= window_ms) {
+        r->key = key;
+        r->start = now;
+        r->count = 1;
+        pthread_mutex_unlock(&rllock);
+        return 1;
+    }
+    int ok = r->count < max;
+    if (ok) r->count++;
+    pthread_mutex_unlock(&rllock);
+    return ok;
+}
+
 /* ---------------------- client pool, epoll and hold timer ---------------- */
 
 static int init_worker_pool(void) {
@@ -204,11 +268,14 @@ static int init_worker_pool(void) {
 
 static struct client *alloc_client(void) {
     if (!free_head) {
-        if (pool_live >= MAXCONN) return NULL;
-        struct client *chunk = calloc(POOLCHUNK, sizeof *chunk);
+        int want = MAXCONN - pool_live;
+        if (want <= 0) return NULL;
+        if (want > POOLCHUNK) want = POOLCHUNK;
+
+        struct client *chunk = calloc((size_t)want, sizeof *chunk);
         if (!chunk) return NULL;
-        pool_live += POOLCHUNK;
-        for (int i = POOLCHUNK - 1; i >= 0; i--) {
+        pool_live += want;
+        for (int i = want - 1; i >= 0; i--) {
             chunk[i].state = ST_FREE;
             chunk[i].free_next = free_head;
             free_head = &chunk[i];
@@ -242,16 +309,30 @@ static void rearm_hold_timer(void) {
     timerfd_settime(hold_tfd, TFD_TIMER_ABSTIME, &its, NULL);
 }
 
-static void hold_enqueue(struct client *c, long deadline_ms) {
+static void hold_enqueue(struct client *c, int64_t deadline_ms) {
     c->state = ST_HOLD;
     c->until = deadline_ms;
     c->in_hold = 1;
-    c->hold_prev = hold_tail;
-    c->hold_next = NULL;
-    if (hold_tail) hold_tail->hold_next = c;
-    else hold_head = c;
-    hold_tail = c;
-    if (hold_head == c) rearm_hold_timer();
+    c->hold_prev = c->hold_next = NULL;
+
+    // deadlines are not monotonic: a 20 ms tail can queue behind a 40 ms
+    // stage pause. keep the list sorted, or the timer fires late.
+    struct client *p = hold_tail;
+    while (p && p->until > deadline_ms) p = p->hold_prev;
+
+    if (!p) {
+        c->hold_next = hold_head;
+        if (hold_head) hold_head->hold_prev = c;
+        else hold_tail = c;
+        hold_head = c;
+    } else {
+        c->hold_prev = p;
+        c->hold_next = p->hold_next;
+        if (p->hold_next) p->hold_next->hold_prev = c;
+        else hold_tail = c;
+        p->hold_next = c;
+    }
+    rearm_hold_timer();
 }
 
 static void hold_unlink(struct client *c) {
@@ -448,7 +529,7 @@ static int step_body2(struct client *c) {
     return 1;
 }
 
-static void flush_hold_queue(long now) {
+static void flush_hold_queue(int64_t now) {
     uint64_t exp;
     while (read(hold_tfd, &exp, sizeof exp) > 0) {}
 
@@ -490,12 +571,33 @@ static void header_value(const char *req, size_t len, const char *name,
         while (v < end && (*v == ' ' || *v == '\t')) v++;
         size_t j = 0;
         while (v + j < end && v[j] != '\r' && v[j] != '\n' && j + 1 < outsz) {
-            out[j] = v[j];
+            unsigned char ch = (unsigned char)v[j];
+            out[j] = (ch < 0x20 || ch == 0x7f) ? '?' : (char)ch;
             j++;
         }
         out[j] = '\0';
         return;
     }
+}
+
+static void client_addr(struct client *c, const char *req, size_t len) {
+    if (!trust_proxy) return;
+
+    char xff[256];
+    header_value(req, len, "X-Forwarded-For", xff, sizeof xff);
+    if (!xff[0]) header_value(req, len, "CF-Connecting-IP", xff, sizeof xff);
+
+    char *comma = strchr(xff, ',');
+    if (comma) *comma = '\0';
+    char *p = xff;
+    while (*p == ' ' || *p == '\t') p++;
+    char *e = p + strlen(p);
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, p, &a4) == 1 || inet_pton(AF_INET6, p, &a6) == 1)
+        snprintf(c->ip, sizeof c->ip, "%s", p);
 }
 
 static int worth_probing(const char *ua) {
@@ -536,6 +638,7 @@ static void route(struct client *c, const char *req, size_t len) {
 
     char ua[256];
     header_value(req, len, "User-Agent", ua, sizeof ua);
+    client_addr(c, req, len);
 
     if (path_len == 4 && memcmp(target, "/oob", 4) == 0) {
         int force = query_len >= 6 && memmem(query, query_len, "force=", 6) != NULL;
@@ -551,13 +654,25 @@ static void route(struct client *c, const char *req, size_t len) {
                 return;
             }
         }
+        // 23 MB per hit is cheap for the caller and expensive for us
+        if (!rate_allow(c->ip, 0, 30, 60000) ||
+            (force && !rate_allow(c->ip, 1, 6, 60000))) {
+            queue_reply(c, "429 Too Many Requests", "text/plain", "", 0, 1);
+            logf_("%s RATE-LIMIT\n", c->ip);
+            return;
+        }
         begin_probe(c);
         return;
     }
 
     if (path_len == 7 && memcmp(target, "/report", 7) == 0) {
+        if (!rate_allow(c->ip, 2, 120, 60000)) {
+            queue_reply(c, "429 Too Many Requests", "text/plain", "", 0, 1);
+            return;
+        }
         const char *p = query_len >= 4 ? memmem(query, query_len, "len=", 4) : NULL;
         long n = p ? strtol(p + 4, NULL, 10) : 0;
+        if (n < 0 || n > 100000000) n = 0;
         if (n > PATCHELEN) __atomic_fetch_add(&nvuln, 1, __ATOMIC_RELAXED);
         else __atomic_fetch_add(&nother, 1, __ATOMIC_RELAXED);
         logf_("%s VERDICT len=%ld ua=\"%.40s\"\n", c->ip, n, ua);
@@ -580,29 +695,32 @@ static void route(struct client *c, const char *req, size_t len) {
     if (path_len == 10 && memcmp(target, "/brscan.js", 10) == 0) {
         static const char js[] =
             "(function(){\n"
-            "  var E = 6000, t0;\n"
-            "  function send(q) { fetch('/report?' + q, {cache:'no-store'}).catch(function(){}); }\n"
+            "  var s = document.currentScript;\n"
+            "  var base = s && s.src ? new URL(s.src).origin : location.origin;\n"
+            "  function send(q) { fetch(base + '/report?' + q, {cache:'no-store'}).catch(function(){}); }\n"
             "  function run() {\n"
-            "    t0 = Date.now();\n"
-            "    fetch('/oob?force=1', {cache:'no-store'})\n"
+            "    var t0 = Date.now(), total = 0;\n"
+            "    fetch(base + '/oob?force=1', {cache:'no-store'})\n"
             "      .then(function(r) {\n"
-            "        var rd = r.body.getReader(), total = 0;\n"
+            "        var rd = r.body.getReader();\n"
             "        function pump() {\n"
             "          return rd.read().then(function(res) {\n"
-            "            if (res.done) return total;\n"
+            "            if (res.done) return;\n"
             "            total += res.value.byteLength;\n"
-            "            if (total > E) { rd.cancel(); return total; }\n"
+            "            if (total > 6000) { rd.cancel(); return; }\n"
             "            return pump();\n"
             "          });\n"
             "        }\n"
             "        return pump();\n"
             "      })\n"
-            "      .then(function(len) { send('len=' + len + '&t=' + (Date.now() - t0)); })\n"
-            "      .catch(function() { send('err=1&t=' + (Date.now() - t0)); });\n"
+            "      .then(function() { send('len=' + total + '&t=' + (Date.now() - t0)); })\n"
+            "      .catch(function(e) { send('len=' + total + '&err=1&t=' + (Date.now() - t0)); });\n"
             "  }\n"
-            "  function later() { setTimeout(run, 1500); }\n"
-            "  if (document.readyState === 'complete') later();\n"
-            "  else addEventListener('load', later);\n"
+            "  window.brscan = {run: run};\n"
+            "  if (s && s.getAttribute('data-auto') === '1') {\n"
+            "    if (document.readyState === 'complete') setTimeout(run, 1500);\n"
+            "    else addEventListener('load', function(){ setTimeout(run, 1500); });\n"
+            "  }\n"
             "})();\n";
         queue_reply(c, "200 OK", "application/javascript", js, sizeof js - 1, 0);
         return;
@@ -612,31 +730,41 @@ static void route(struct client *c, const char *req, size_t len) {
         static const char page[] =
             "<!doctype html><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>brscan</title>"
             "<pre id=o style='font:13px ui-monospace;white-space:pre-wrap'>brscan</pre>\n"
+            "<p style='font:13px system-ui;max-width:40em'>This pulls a 23 MB brotli"
+            " stream and can crash a vulnerable browser tab. Run it only on a device"
+            " you are allowed to test.</p>\n"
+            "<button id=b>Run probe</button>\n"
             "<script>\n"
-            "var E = 6000, V = 8391286, o = document.getElementById('o');\n"
+            "var E = 6000, o = document.getElementById('o'), b = document.getElementById('b');\n"
             "function say(s) { o.textContent += '\\n' + s; }\n"
-            "var t0 = Date.now();\n"
-            "fetch('/oob?force=1', {cache:'no-store'})\n"
-            "  .then(function(r) {\n"
-            "    var rd = r.body.getReader(), total = 0;\n"
-            "    function pump() {\n"
-            "      return rd.read().then(function(res) {\n"
-            "        if (res.done) return total;\n"
-            "        total += res.value.byteLength;\n"
-            "        if (total > E) { rd.cancel(); return total; }\n"
-            "        return pump();\n"
-            "      });\n"
-            "    }\n"
-            "    return pump();\n"
-            "  })\n"
-            "  .then(function(len) {\n"
-            "    var bad = len > 5200;\n"
-            "    say('len=' + len + ' ' + (Date.now() - t0) + 'ms -> ' +\n"
-            "        (bad ? 'vulnerable' : 'patched'));\n"
-            "    fetch('/report?len=' + len, {cache:'no-store'});\n"
-            "  })\n"
-            "  .catch(function(e) { say('err: ' + e); });\n"
+            "b.onclick = function() {\n"
+            "  b.disabled = true; o.textContent = 'brscan';\n"
+            "  var t0 = Date.now(), total = 0;\n"
+            "  fetch('/oob?force=1', {cache:'no-store'})\n"
+            "    .then(function(r) {\n"
+            "      var rd = r.body.getReader();\n"
+            "      function pump() {\n"
+            "        return rd.read().then(function(res) {\n"
+            "          if (res.done) return;\n"
+            "          total += res.value.byteLength;\n"
+            "          if (total > E) { rd.cancel(); return; }\n"
+            "          return pump();\n"
+            "        });\n"
+            "      }\n"
+            "      return pump();\n"
+            "    })\n"
+            "    .then(function() { done(null); })\n"
+            "    .catch(function(e) { done(e); });\n"
+            "  function done(err) {\n"
+            "    var bad = total > 5200;\n"
+            "    var verdict = bad ? 'vulnerable' : total >= 5000 ? 'patched' : 'inconclusive';\n"
+            "    say('len=' + total + ' ' + (Date.now() - t0) + 'ms -> ' + verdict);\n"
+            "    fetch('/report?len=' + total + (err ? '&err=1' : ''), {cache:'no-store'});\n"
+            "    b.disabled = false;\n"
+            "  }\n"
+            "};\n"
             "</script>\n";
         queue_reply(c, "200 OK", "text/html; charset=utf-8", page, sizeof page - 1, 0);
         return;
@@ -651,6 +779,51 @@ struct worker_arg {
     int port;
     int id;
 };
+
+static int listen_socket(int port) {
+    char portstr[8];
+    snprintf(portstr, sizeof portstr, "%d", port);
+
+    for (int pass = 0; pass < 2; pass++) {
+        const char *addr = pass == 0 ? bind_addr : "0.0.0.0";
+        if (pass == 1 && strcmp(bind_addr, "::") != 0) break;
+
+        struct addrinfo hints = {
+            .ai_family = AF_UNSPEC,
+            .ai_socktype = SOCK_STREAM,
+            .ai_flags = AI_PASSIVE,
+        };
+        struct addrinfo *res = NULL;
+        int gai = getaddrinfo(addr, portstr, &hints, &res);
+        if (gai != 0) continue;
+
+        int ls = -1;
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            int fd = socket(ai->ai_family,
+                            ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                            ai->ai_protocol);
+            if (fd < 0) continue;
+
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &one, sizeof one);
+            if (ai->ai_family == AF_INET6) {
+                int zero = 0;
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+            }
+
+            if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 4096) == 0) {
+                ls = fd;
+                break;
+            }
+            close(fd);
+        }
+        freeaddrinfo(res);
+        if (ls >= 0) return ls;
+    }
+    return -1;
+}
 
 static void *serve_loop(void *arg) {
     struct worker_arg *wa = arg;
@@ -673,22 +846,11 @@ static void *serve_loop(void *arg) {
     // spare descriptor, so a run out of descriptors can still be accepted and dropped
     int idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 
-    int ls = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    setsockopt(ls, IPPROTO_TCP, TCP_DEFER_ACCEPT, &one, sizeof one);
-
-    struct sockaddr_in sa = {
-        .sin_family = AF_INET,
-        .sin_port = htons((uint16_t)port),
-        .sin_addr.s_addr = INADDR_ANY,
-    };
-    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) {
-        perror("bind");
+    int ls = listen_socket(port);
+    if (ls < 0) {
+        perror("listen");
         exit(1);
     }
-    listen(ls, 4096);
 
     struct epoll_event ev_ls  = { .events = EPOLLIN, .data.ptr = &tag_listen };
     struct epoll_event ev_tfd = { .events = EPOLLIN, .data.ptr = &tag_timer  };
@@ -698,7 +860,7 @@ static void *serve_loop(void *arg) {
     logf_("worker %d on :%d\n", id, port);
 
     struct epoll_event evs[512];
-    long last_sweep = nowms();
+    int64_t last_sweep = nowms();
 
     while (!g_stop) {
         int n = epoll_wait(epfd, evs, 512, 500);
@@ -707,13 +869,14 @@ static void *serve_loop(void *arg) {
             perror("epoll_wait");
             break;
         }
-        long t = nowms();
+        int64_t t = nowms();
 
         for (int i = 0; i < n; i++) {
             void *ptr = evs[i].data.ptr;
 
             if (ptr == &tag_listen) {
-                for (;;) {
+                // a SYN flood should not keep us from the timer and send paths
+                for (int burst = 0; burst < 64; burst++) {
                     int fd = accept4(ls, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if (fd < 0) {
                         if (errno == EMFILE && idle_fd >= 0) {
@@ -736,10 +899,12 @@ static void *serve_loop(void *arg) {
                     nc->evmask = EPOLLIN;
                     nc->last_active = t;
 
-                    struct sockaddr_in peer;
+                    struct sockaddr_storage peer;
                     socklen_t pl = sizeof peer;
                     if (!getpeername(fd, (struct sockaddr *)&peer, &pl))
-                        inet_ntop(AF_INET, &peer.sin_addr, nc->ip, sizeof nc->ip);
+                        getnameinfo((struct sockaddr *)&peer, pl,
+                                    nc->ip, sizeof nc->ip, NULL, 0,
+                                    NI_NUMERICHOST);
 
                     nc->slot = nclients;
                     active_clients[nclients++] = nc;
@@ -1130,6 +1295,10 @@ static size_t decoded_so_far;
 static ssize_t available(struct http *h) {
     if (h->pos < h->len) return (ssize_t)(h->len - h->pos);
     for (;;) {
+        if (probe_ms_left() == 0) {
+            errno = ETIMEDOUT;
+            return -2;
+        }
         ssize_t n = read(h->fd, h->buf, sizeof h->buf);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return n;
@@ -1169,8 +1338,8 @@ static int read_bytes(struct http *h, uint8_t *dst, size_t n) {
 }
 
 static void feed(BrotliDecoderState *st, const uint8_t *in, size_t n,
-                 size_t *total, int *dec_err) {
-    if (n == 0 || *dec_err != 0) return;
+                 size_t *total, int *dec_err, int *limit_hit) {
+    if (n == 0 || *dec_err != 0 || *limit_hit) return;
 
     uint8_t out[65536];
     size_t off = 0;
@@ -1187,6 +1356,10 @@ static void feed(BrotliDecoderState *st, const uint8_t *in, size_t n,
         off = n - in_avail;
         *total += sizeof out - out_avail;
         __atomic_store_n(&decoded_so_far, *total, __ATOMIC_RELAXED);
+        if (*total > MAX_OUTPUT) {
+            *limit_hit = 1;
+            return;
+        }
 
         if (r == BROTLI_DECODER_RESULT_ERROR) {
             *dec_err = (int)BrotliDecoderGetErrorCode(st);
@@ -1220,13 +1393,20 @@ static void on_segv(int sig) {
     (void)sig;
     static const char pfx[]  = "decoded ";
     static const char mid[]  = " bytes, then the decoder died on a signal\n";
-    static const char tail[] = "=> vulnerable, out-of-bounds write past the buffer\n";
+    static const char vuln[] = "=> vulnerable, out-of-bounds write past the buffer\n";
+    static const char odd[]  = "=> inconclusive, crash before the trigger point\n";
 
     size_t n = __atomic_load_n(&decoded_so_far, __ATOMIC_RELAXED);
     sig_write_raw(1, pfx, sizeof pfx - 1);
     sig_write_size(1, n);
     sig_write_raw(1, mid, sizeof mid - 1);
-    sig_write_raw(1, tail, sizeof tail - 1);
+
+    // a crash well before the block switch is some other bug, not this one
+    if (n < CRASH_MIN) {
+        sig_write_raw(1, odd, sizeof odd - 1);
+        _exit(3);
+    }
+    sig_write_raw(1, vuln, sizeof vuln - 1);
     _exit(0);
 }
 
@@ -1290,6 +1470,44 @@ static int parse_http_url(const char *url, char *host, size_t host_cap,
     return 0;
 }
 
+static int connect_timeout(int fd, const struct sockaddr *sa, socklen_t salen) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+
+    int r = connect(fd, sa, salen);
+    if (r < 0 && errno != EINPROGRESS) return -1;
+
+    if (r < 0) {
+        struct pollfd p = { .fd = fd, .events = POLLOUT };
+        int left = probe_ms_left();
+        if (left == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        do {
+            r = poll(&p, 1, left);
+        } while (r < 0 && errno == EINTR);
+        if (r == 0) {
+            probe_timed_out = 1;
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (r < 0) return -1;
+
+        int err = 0;
+        socklen_t elen = sizeof err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0) return -1;
+        if (err) {
+            errno = err;
+            return -1;
+        }
+    }
+
+    if (fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) return -1;
+    return 0;
+}
+
 static int check_url(const char *url) {
     char host[256], port_str[8];
     const char *path = NULL;
@@ -1300,6 +1518,9 @@ static int check_url(const char *url) {
         fprintf(stderr, "bad url, http://host[:port]/path only\n");
         return 2;
     }
+
+    probe_timed_out = 0;
+    probe_deadline = nowms() + probe_timeout_ms;
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
@@ -1316,26 +1537,42 @@ static int check_url(const char *url) {
     int fd = -1;
     int last_errno = 0;
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        fd = socket(ai->ai_family,
+                    ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    ai->ai_protocol);
         if (fd < 0) {
             last_errno = errno;
             continue;
         }
-        struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        if (connect_timeout(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
         last_errno = errno;
         close(fd);
         fd = -1;
+        if (probe_timed_out) break;
     }
     freeaddrinfo(res);
 
     if (fd < 0) {
+        if (probe_timed_out) {
+            fprintf(stderr, "connect: timed out after %d ms\n", probe_timeout_ms);
+            return 3;
+        }
         fprintf(stderr, "connect: %s\n", strerror(last_errno));
         return 2;
     }
+
+    int left = probe_ms_left();
+    if (left == 0) {
+        fprintf(stderr, "timed out after %d ms\n", probe_timeout_ms);
+        close(fd);
+        return 3;
+    }
+    struct timeval tv = {
+        .tv_sec = left / 1000,
+        .tv_usec = (left % 1000) * 1000,
+    };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
     char host_hdr[300];
     int default_port = (strcmp(port_str, "80") == 0);
@@ -1370,6 +1607,11 @@ static int check_url(const char *url) {
     struct http h = { .fd = fd };
     char line[512];
     if (read_line(&h, line, sizeof line) < 0) {
+        if (probe_timed_out) {
+            fprintf(stderr, "timed out after %d ms\n", probe_timeout_ms);
+            close(fd);
+            return 3;
+        }
         fprintf(stderr, "empty answer\n");
         close(fd);
         return 2;
@@ -1386,6 +1628,11 @@ static int check_url(const char *url) {
     for (;;) {
         int r = read_line(&h, line, sizeof line);
         if (r < 0) {
+            if (probe_timed_out) {
+                fprintf(stderr, "timed out after %d ms\n", probe_timeout_ms);
+                close(fd);
+                return 3;
+            }
             fprintf(stderr, "connection dropped while reading headers\n");
             close(fd);
             return 2;
@@ -1413,7 +1660,7 @@ static int check_url(const char *url) {
     struct sigaction old_segv, old_bus, act;
     memset(&act, 0, sizeof act);
     act.sa_handler = on_segv;
-    act.sa_flags = SA_ONSTACK | SA_NODEFER;
+    act.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
     sigaction(SIGSEGV, &act, &old_segv);
     sigaction(SIGBUS, &act, &old_bus);
 
@@ -1421,8 +1668,9 @@ static int check_url(const char *url) {
     size_t total = 0;
     int dec_err = 0;
     int io_err = 0;
+    int limit_hit = 0;
 
-    while (!dec_err && !io_err) {
+    while (!dec_err && !io_err && !limit_hit) {
         if (chunked) {
             if (read_line(&h, line, sizeof line) < 0) {
                 io_err = 1;
@@ -1436,13 +1684,13 @@ static int check_url(const char *url) {
             }
             if (size == 0) break;
 
-            while (size > 0 && !dec_err) {
+            while (size > 0 && !dec_err && !limit_hit) {
                 size_t take = size < sizeof buf ? size : sizeof buf;
                 if (read_bytes(&h, buf, take) < 0) {
                     io_err = 1;
                     break;
                 }
-                feed(st, buf, take, &total, &dec_err);
+                feed(st, buf, take, &total, &dec_err, &limit_hit);
                 size -= take;
             }
             if (!dec_err && !io_err && read_line(&h, line, sizeof line) < 0) {
@@ -1456,7 +1704,7 @@ static int check_url(const char *url) {
                 io_err = 1;
                 break;
             }
-            feed(st, buf, take, &total, &dec_err);
+            feed(st, buf, take, &total, &dec_err, &limit_hit);
             clen -= (long)take;
         } else {
             ssize_t n = available(&h);
@@ -1465,7 +1713,7 @@ static int check_url(const char *url) {
                 break;
             }
             if (n == 0) break;
-            feed(st, h.buf + h.pos, (size_t)n, &total, &dec_err);
+            feed(st, h.buf + h.pos, (size_t)n, &total, &dec_err, &limit_hit);
             h.pos += (size_t)n;
         }
     }
@@ -1476,7 +1724,16 @@ static int check_url(const char *url) {
     if (has_altstack) sigaltstack(&old_ss, NULL);
     close(fd);
 
+    if (limit_hit) {
+        fprintf(stderr, "output limit reached after %zu decoded bytes\n", total);
+        return 3;
+    }
     if (io_err) {
+        if (probe_timed_out) {
+            fprintf(stderr, "timed out after %d ms (%zu decoded bytes)\n",
+                    probe_timeout_ms, total);
+            return 3;
+        }
         fprintf(stderr, "connection dropped after %zu decoded bytes\n", total);
         return 2;
     }
@@ -1523,55 +1780,135 @@ static void raise_nofile_limit(rlim_t want) {
     }
 }
 
-static void usage(void) {
-    fprintf(stderr,
-        "brscan - CVE-2026-111497 detector\n\n"
+static void usage(FILE *f) {
+    fprintf(f,
+        "brscan %s - CVE-2026-111497 detector\n\n"
         "  brscan gen <payload.bin>\n"
-        "  brscan serve [payload.bin|-] [port] [workers]\n"
-        "  brscan probe <url>\n"
-        "  brscan scan <targets.txt> [-o out.jsonl] [-p port] [-c n] [--rate n] [--timeout s] [--resume]\n\n"
-        "  '-' builds the stream in memory instead of reading a file\n");
+        "  brscan serve [options] [payload|-] [port] [workers]\n"
+        "  brscan probe [options] <url>\n"
+        "  brscan scan <targets.txt> [-o out.jsonl] [-c n] [--rate n] [--timeout s] [--resume]\n\n"
+        "serve options:\n"
+        "  --bind ADDR      listen address, default :: (dual stack)\n"
+        "  --port N         port, default 8088\n"
+        "  --workers N      worker threads\n"
+        "  --trust-proxy    take the client ip from X-Forwarded-For\n\n"
+        "probe options:\n"
+        "  --timeout MS     whole probe deadline, default 30000\n\n"
+        "  '-' builds the stream in memory instead of reading a file\n",
+        BRSCAN_VERSION);
+}
+
+static int all_digits(const char *s) {
+    if (!*s) return 0;
+    for (; *s; s++)
+        if (*s < '0' || *s > '9') return 0;
+    return 1;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        usage();
+        usage(stderr);
         return 2;
     }
+    if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
+        usage(stdout);
+        return 0;
+    }
+    if (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version")) {
+        printf("brscan %s\n", BRSCAN_VERSION);
+        return 0;
+    }
     if (!strcmp(argv[1], "gen")) {
-        if (argc < 3) {
-            usage();
+        if (argc != 3) {
+            usage(stderr);
             return 2;
         }
         return make_payload(argv[2]);
     }
     if (!strcmp(argv[1], "probe")) {
-        if (argc < 3) {
-            usage();
+        const char *url = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--timeout") && i + 1 < argc)
+                probe_timeout_ms = atoi(argv[++i]);
+            else if (!strncmp(argv[i], "--timeout=", 10))
+                probe_timeout_ms = atoi(argv[i] + 10);
+            else if (argv[i][0] == '-') {
+                fprintf(stderr, "unknown option: %s\n", argv[i]);
+                return 2;
+            } else if (!url) {
+                url = argv[i];
+            } else {
+                usage(stderr);
+                return 2;
+            }
+        }
+        if (!url || probe_timeout_ms < 1000 || probe_timeout_ms > 600000) {
+            usage(stderr);
             return 2;
         }
-        return check_url(argv[2]);
+        return check_url(url);
     }
-    if (!strcmp(argv[1], "scan")) return scan_main(argc - 1, argv + 1);
+    if (!strcmp(argv[1], "scan"))
+        return scan_main(argc - 2, argv + 2);
+    if (strcmp(argv[1], "serve")) {
+        fprintf(stderr, "unknown command: %s\n", argv[1]);
+        usage(stderr);
+        return 2;
+    }
 
-    int at = strcmp(argv[1], "serve") ? 1 : 2;
-    // `brscan serve 8088` means port 8088, not a file called 8088
     const char *path = "-";
     int port = 8088;
-    int have_port = 0;
-    if (argc > at && strspn(argv[at], "0123456789") == strlen(argv[at])) {
-        port = atoi(argv[at]);
-        have_port = 1;
-        at++;
-    } else if (argc > at) {
-        path = argv[at];
-        at++;
+    int nworkers = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    int port_set = 0, workers_set = 0;
+    const char *pos[4];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--bind") && i + 1 < argc) {
+            bind_addr = argv[++i];
+        } else if (!strncmp(a, "--bind=", 7)) {
+            bind_addr = a + 7;
+        } else if (!strcmp(a, "--port") && i + 1 < argc) {
+            port = atoi(argv[++i]);
+            port_set = 1;
+        } else if (!strncmp(a, "--port=", 7)) {
+            port = atoi(a + 7);
+            port_set = 1;
+        } else if (!strcmp(a, "--workers") && i + 1 < argc) {
+            nworkers = atoi(argv[++i]);
+            workers_set = 1;
+        } else if (!strncmp(a, "--workers=", 10)) {
+            nworkers = atoi(a + 10);
+            workers_set = 1;
+        } else if (!strcmp(a, "--trust-proxy")) {
+            trust_proxy = 1;
+        } else if (a[0] == '-' && strcmp(a, "-")) {
+            fprintf(stderr, "unknown option: %s\n", a);
+            return 2;
+        } else if (npos < 4) {
+            pos[npos++] = a;
+        } else {
+            usage(stderr);
+            return 2;
+        }
     }
-    if (!have_port && argc > at) {
-        port = atoi(argv[at]);
-        at++;
+
+    // `brscan serve 8088` means port 8088, not a file called 8088
+    int at = 0;
+    if (npos > at && !all_digits(pos[at])) path = pos[at++];
+    if (npos > at && !port_set) {
+        port = atoi(pos[at++]);
+        port_set = 1;
     }
-    int nworkers = (argc > at) ? atoi(argv[at]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (npos > at && !workers_set) {
+        nworkers = atoi(pos[at++]);
+        workers_set = 1;
+    }
+    if (at != npos) {
+        usage(stderr);
+        return 2;
+    }
 
     if (port < 1 || port > 65535) {
         fprintf(stderr, "bad port: %d\n", port);
@@ -1579,6 +1916,10 @@ int main(int argc, char **argv) {
     }
     if (nworkers < 1) nworkers = 1;
     if (nworkers > 256) nworkers = 256;
+    if (!bind_addr || !*bind_addr) {
+        fprintf(stderr, "empty bind address\n");
+        return 2;
+    }
 
     if (!strcmp(path, "-")) {
         logf_("building the stream in memory (memfd)...\n");
@@ -1604,6 +1945,18 @@ int main(int argc, char **argv) {
             fprintf(stderr, "payload file too short\n");
             close(payload_fd);
             return 1;
+        }
+        if (payload_len == DEFAULT_PAYLOAD_LEN) {
+            uint8_t tail[sizeof STAGE2];
+            if (pread(payload_fd, tail, sizeof tail,
+                      payload_len - (off_t)sizeof tail) != (ssize_t)sizeof tail ||
+                memcmp(tail, STAGE2, sizeof STAGE2) != 0) {
+                fprintf(stderr, "payload tail does not match the built-in trigger\n");
+                close(payload_fd);
+                return 1;
+            }
+        } else {
+            logf_("warning: custom payload, %lld bytes\n", (long long)payload_len);
         }
         if (posix_fadvise(payload_fd, 0, payload_len, POSIX_FADV_WILLNEED) != 0)
             logf_("warning: posix_fadvise failed\n");
@@ -1645,8 +1998,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    logf_("brscan :%d, workers %d, payload %lld bytes\n",
-          port, nworkers, (long long)payload_len);
+    logf_("brscan %s:%d, workers %d, payload %lld bytes\n",
+          bind_addr, port, nworkers, (long long)payload_len);
 
     int started = 0;
     for (int i = 0; i < nworkers; i++) {

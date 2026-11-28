@@ -1,0 +1,134 @@
+.TH BRSCAN 1 "November 2026" "brscan 0.2.0" "User Commands"
+.SH NAME
+brscan \- detector for CVE-2026-111497
+.SH SYNOPSIS
+.B brscan
+.I gen payload.bin
+.br
+.B brscan
+.I serve
+.RI [ options ]
+.RI [ payload | \- ]
+.RI [ port ]
+.RI [ workers ]
+.br
+.B brscan
+.I probe
+.RI [ options ]
+.I url
+.br
+.B brscan
+.I scan
+.I targets.txt
+.RI [ options ]
+.SH DESCRIPTION
+.B brscan
+serves a 23 MB brotli stream and reads the length of the decoded body. A
+vulnerable decoder writes past its ring buffer and returns 8391286 bytes; a
+patched one rejects the block switch with code \-17 and returns 5098.
+.PP
+The probe triggers memory corruption on purpose. Use it only on systems you own
+or have written permission to test.
+.SH COMMANDS
+.TP
+.B gen \fIpayload.bin\fR
+Write the trigger stream. The output is deterministic: 23068820 bytes.
+.TP
+.B serve \fR[options] [payload|\-] [port] [workers]
+Start the HTTP server. A bare number in the first position is the port.
+.RB \- builds
+the stream into a sealed memfd instead of reading a file.
+.TP
+.B probe \fR[options] \fIurl\fR
+Fetch the stream and decode it with the local libbrotli.
+.TP
+.B scan \fItargets.txt\fR [options]
+Probe a list of hosts. One target per line: an address, a CIDR block, an
+address range, or an http URL. Each probe runs in a forked child.
+.SH SERVE OPTIONS
+.TP
+.B \-\-bind \fIaddr\fR
+Listen address. Default is
+.BR :: ,
+dual stack. Use
+.B 127.0.0.1
+to keep it local.
+.TP
+.B \-\-port \fIn\fR
+TCP port, default 8088.
+.TP
+.B \-\-workers \fIn\fR
+Worker threads, one epoll and one timerfd queue each.
+.TP
+.B \-\-trust\-proxy
+Take the client address from
+.B X\-Forwarded\-For
+or
+.BR CF\-Connecting\-IP .
+Only behind a proxy you control.
+.SH PROBE OPTIONS
+.TP
+.B \-\-timeout \fIms\fR
+Whole probe deadline in milliseconds, default 30000.
+.SH SCAN OPTIONS
+.TP
+.B \-\-out \fIfile\fR
+Append one JSON line per target.
+.TP
+.B \-\-resume
+Skip targets already present in the output file.
+.TP
+.B \-\-conc \fIn\fR
+Number of forked probes, default 200.
+.TP
+.B \-\-rate \fIn\fR
+Global connect starts per second, 0 means unlimited.
+.TP
+.B \-\-timeout \fIs\fR
+Per-target deadline in seconds, default 10.
+.SH ROUTES
+.TP
+.B /oob
+The probe. Chunked, 23 MB. Any
+.B force=
+skips dedupe and the UA filter.
+.TP
+.B /report?len=N
+Client verdict, written to stderr.
+.TP
+.B /brscan.js
+Embeddable snippet. It does nothing on load unless the script tag has
+.BR data\-auto="1" .
+.TP
+.B /stats
+JSON counters.
+.TP
+.B /
+Page with a button that starts the probe.
+.SH EXIT STATUS
+.TP
+.B 0
+Vulnerable.
+.TP
+.B 1
+Patched, or not our stream.
+.TP
+.B 2
+Usage, DNS, connect or protocol error.
+.TP
+.B 3
+Inconclusive: timeout, output limit, or a crash before the trigger.
+.SH EXAMPLES
+.PP
+.nf
+brscan gen payload.bin
+brscan serve payload.bin 8088 4
+brscan probe http://127.0.0.1:8088/oob?force=1
+.fi
+.SH SEE ALSO
+.BR curl (1),
+.BR nginx (8)
+.PP
+https://github.com/Tenrion618/brscan
+.SH LICENSE
+MIT.
