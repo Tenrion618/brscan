@@ -102,8 +102,8 @@ static unsigned long nprobes, nvuln, nother, total_conns;
 
 static __thread int epfd = -1;
 static __thread int hold_tfd = -1;
-static __thread struct client *pool;
 static __thread struct client *free_head;
+static __thread int pool_live;
 static __thread struct client *active_clients[MAXCONN];
 static __thread int nclients;
 static __thread struct client *hold_head;
@@ -193,19 +193,25 @@ static int seen_check_and_mark(uint64_t key) {
 /* ---------------------- client pool, epoll and hold timer ---------------- */
 
 static int init_worker_pool(void) {
-    pool = calloc(MAXCONN, sizeof *pool);
-    if (!pool) return -1;
-    free_head = NULL;
-    for (int i = MAXCONN - 1; i >= 0; i--) {
-        pool[i].state = ST_FREE;
-        pool[i].free_next = free_head;
-        free_head = &pool[i];
-    }
     return 0;
 }
 
+// the pool grows in chunks: reserving 20k structs per worker up front costs
+// eighty megabytes each, and a scan rarely needs them all
+#define POOLCHUNK 128
+
 static struct client *alloc_client(void) {
-    if (!free_head) return NULL;
+    if (!free_head) {
+        if (pool_live >= MAXCONN) return NULL;
+        struct client *chunk = calloc(POOLCHUNK, sizeof *chunk);
+        if (!chunk) return NULL;
+        pool_live += POOLCHUNK;
+        for (int i = POOLCHUNK - 1; i >= 0; i--) {
+            chunk[i].state = ST_FREE;
+            chunk[i].free_next = free_head;
+            free_head = &chunk[i];
+        }
+    }
     struct client *c = free_head;
     free_head = c->free_next;
     memset(c, 0, sizeof *c);
@@ -857,7 +863,6 @@ static void *serve_loop(void *arg) {
     if (idle_fd >= 0) close(idle_fd);
     close(hold_tfd);
     close(epfd);
-    free(pool);
     return NULL;
 }
 
