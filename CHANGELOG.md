@@ -20,6 +20,9 @@
 - scan: `--port` for bare IPs, `--contact` in User-Agent, absolute deadline,
   128 KB reads, `AI_NUMERICHOST` for literals, SIGTERM drain, strict number
   parsing, IPv6-with-port parsing
+- gen/serve: `--variant crash|leak` selects the stage2 destination offset;
+  the leak variant (0x28ff) stays the default
+- serve: `full=1` reads the stream to the end with a 12 MB cap
 - serve: `hold=` and `tail=` query parameters vary the stage pause, the page
   forwards its query string, and verdict logs carry the variant, elapsed time
   and report errors
@@ -27,6 +30,8 @@
   pipeline
 - docs: device testing guide with a USB backup, timing matrix and recovery
   steps
+- docs: trigger analysis with the unchecked status, stage2 byte layout and the
+  boundary between the write, the read and the unproven claims
 
 ## 0.2.0
 

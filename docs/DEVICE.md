@@ -57,6 +57,14 @@ usually merges the chunks again and the trigger disappears; raising it to 50
 keeps the gap but slows the page. A variant is written into the log line, so
 results can be compared after the fact.
 
+## full stream
+
+The default page stops after 6 KB. Open `http://<host-ip>:8088/?full=1` to read
+to the end instead, with a 12 MB cap. On the vulnerable CFNetwork path the
+default `leak` payload can return 8,391,286 bytes with a normal end; that is an
+out-of-bounds read. A tab that reloads by itself is the crash variant instead.
+No memory contents are reported — only the length goes into the log.
+
 For a crash trail, run `idevicesyslog` while tapping and look for
 `WebKit.Networking`, `CFNetwork` or a `Brotli` frame. A tab that reloads by
 itself is a crash, not a verdict; count it separately.

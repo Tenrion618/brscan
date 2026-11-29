@@ -50,6 +50,9 @@ stage1 and stage2 bytes match the public PoC
 [MchinaMd57764/CVE-2026-111497-PoC](https://github.com/MchinaMd57764/CVE-2026-111497-PoC)
 (MIT); see [NOTICE](NOTICE). `serve` checks the tail of a payload with the
 default length and refuses a file that does not match the built-in trigger.
+The byte layout and the 5098 / 5119 / 8391286 split are explained in
+[docs/ANALYSIS.md](docs/ANALYSIS.md) (Russian:
+[docs/ANALYSIS.ru.md](docs/ANALYSIS.ru.md)).
 
 ## server
 
@@ -59,7 +62,9 @@ default length and refuses a file that does not match the built-in trigger.
     ./brscan serve --bind 0.0.0.0 --port 8088 --workers 4
 
 positional arguments are `[payload|-] [port] [workers]`. A bare number in the
-first position is taken as the port. `-` builds the stream into a sealed memfd
+first position is taken as the port. `--variant crash|leak` selects the stage2
+destination offset (`0x2800` or `0x28ff`, the default) and must match the
+payload; `gen --variant` writes either file. `-` builds the stream into a sealed memfd
 (`F_SEAL_SHRINK|GROW|WRITE`) and keeps it there; with a file the same bytes are
 read into memory at startup anyway, memfd only removes the file from the picture.
 

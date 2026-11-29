@@ -288,6 +288,27 @@ test_payload_identity() {
     fi
     pass "repeated gen is byte-for-byte identical"
     say "      (full stream md5 $mfull, $sz bytes)"
+
+    d=$(python3 -c 'import sys; print(int.from_bytes(open(sys.argv[1],"rb").read()[-127:][11:15],"little"))' "$TMP/p.bin")
+    if [ "$d" -eq 10495 ]; then
+        pass "default variant is leak (0x28ff)"
+    else
+        fail "default landing offset $d, expected 10495"
+    fi
+    for v in crash leak; do
+        "$BIN_SYS" gen --variant "$v" "$TMP/p-$v.bin" >/dev/null 2>&1 || {
+            fail "gen --variant $v failed"
+            return 1
+        }
+        d=$(python3 -c 'import sys; print(int.from_bytes(open(sys.argv[1],"rb").read()[-127:][11:15],"little"))' "$TMP/p-$v.bin")
+        want=10495
+        [ "$v" = crash ] && want=10240
+        if [ "$d" -eq "$want" ]; then
+            pass "variant $v: landing offset 0x$(printf '%x' "$d")"
+        else
+            fail "variant $v: landing offset $d, expected $want"
+        fi
+    done
     return 0
 }
 
@@ -554,6 +575,11 @@ test_scan() {
     else
         fail "report: variant was not logged: $(tail -5 "$TMP/srv-$port.log")"
     fi
+    page=$(curl -s -m 10 "http://127.0.0.1:$port/")
+    case $page in
+        *"full=1"*"12000000"*) pass "page: full-stream mode is present" ;;
+        *) fail "page: full-stream mode missing" ;;
+    esac
 
     zdir=$TMP/zones
     mkdir -p "$zdir" || return 1
