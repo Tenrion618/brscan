@@ -1,7 +1,8 @@
 # brscan
 
-Detector for CVE-2026-111497 (Node2Shell / HTTP2Shell). One HTTP request, a
-23 MB brotli stream, verdict by the length of the decoded body. C, two files.
+Detector for CVE-2026-111497 (Node2Shell, also called HTTP2Shell in public
+PoCs). One HTTP request, a 23 MB brotli stream, verdict by the length of the
+decoded body. C, two source files.
 `libbrotlidec` is used by `probe` and `scan` only; the server and the generator
 do not call it.
 
