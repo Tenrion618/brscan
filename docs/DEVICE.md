@@ -71,10 +71,14 @@ itself is a crash, not a verdict; count it separately.
 
 ## observed on iOS 27.2 (24B119)
 
-All four timings reported `len=1053674`, above the 5200 threshold: the decoder
-accepted the block switch. The number is not fixed — it contains a buffered
-1 MiB stage1 chunk plus the 5098 bytes a patched decoder stops at. Compare
+All four timings reported `len` above the 5200 threshold (10495 or 1053674):
+the decoder accepted the block switch. The number is not fixed — it depends on
+how much of the 1 MiB stage1 chunk was buffered before the cancel. Compare
 against the threshold, not against a recorded length.
+
+With `?full=1` the same device returned `len=8391286` twice, `err=0`, in about
+1.1–1.3 s. That matches the published out-of-bounds read body length; the tab
+stayed alive. Only the length was reported, no memory contents.
 
 ## after the test
 

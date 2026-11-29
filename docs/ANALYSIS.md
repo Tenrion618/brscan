@@ -122,7 +122,8 @@ for the 8391286-byte body.
 - ASan invalid write in `memmove16` on the native build; MTE crash in
   `WebKit.Networking` on vulnerable iOS.
 - The oversized 8391286-byte body over `fetch()`, with three matching runs and
-  canary controls showing the decode happens outside the page process.
+  canary controls showing the decode happens outside the page process. On
+  iOS 27.2 (24B119) this server reproduced it twice with `?full=1`, `err=0`.
 
 ## what is not proven
 
