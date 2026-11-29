@@ -135,23 +135,49 @@ and decoded output is capped at 16 MB. Exit codes:
 
 ## scan
 
-    ./brscan scan targets.txt -o out.jsonl -c 200 --rate 50 --timeout 10
+    ./brscan scan targets.txt -o out.jsonl -c 64 --rate 50 --timeout 10
+    ./brscan scan open.txt --port 8088 -c 256 --rate 1000 --authorized
+    ./brscan scan --country RU,DE --authorized --rate 20 -c 64
+    ./brscan scan --mode clients
+    ./brscan scan --mode services
 
-one target per line: `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`, or an
-`http://` URL. `#` and empty lines are ignored. Each probe runs in a forked
-child, so a vulnerable decoder takes the child with it and the parent reuses
-the slot. Verdicts are `vuln`, `patched`, `filtered` and `error`; `--resume`
-skips hosts already present in the jsonl. `--rate` is a global connect rate,
-not a per-slot one. Ranges expand in memory: a /16 is fine, a /8 is 16M targets
-and should be sharded. Details in [docs/SCAN.md](docs/SCAN.md).
+`scan` has three modes. `servers` (the default) probes endpoints that serve the
+brotli stream; it needs a target list or `--country`/`--world`. `clients` is for
+browser and device testing: those hosts do not listen on a port, so the command
+prints the link and the steps instead of pretending to scan them. `services`
+explains why a third-party decoder cannot be judged from outside and points at
+the local PoCs. If a mode cannot scan, it says so and gives a link.
+
+A target line is `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`, `host:port`, or
+an `http://` URL. `#` and empty lines are ignored. Ranges stay compact: one
+entry holds 2^32 addresses, and overlapping ranges are merged before the run.
+Private and reserved ranges are dropped for `--country`/`--world` unless
+`--include-private` is set. Country zones come from ipdeny and are cached under
+`$HOME/.cache/brscan/zones`; `curl` and `tar` are needed to fetch them.
+
+Each target runs in a long-lived worker. A vulnerable decoder dies in that
+worker, the parent records the verdict and respawns it. Targets are visited in a
+seeded random order, so `--shard k/n --seed S` gives disjoint sets on several
+machines; every shard must use the same seed. `--rate` limits target starts per
+second across the whole pool. Verdicts are `vuln`, `patched` and `error`.
+`--resume` skips hosts already in the jsonl and adds new ones as they finish.
+Mass scans require `--authorized`. Details in [docs/SCAN.md](docs/SCAN.md).
 
 ## numbers
 
-loopback, Intel Ultra 9 275HX, four workers:
+loopback, 24 cores, 16 workers in the server, every target a live endpoint:
 
-    one probe        190 ms, 120 MB/s
-    64 parallel      207 probes/s
-    256 parallel     318 probes/s
+    one probe         ~440 ms, ~52 MB/s
+     4 workers          ~12 probes/s
+    16 workers          ~52 probes/s
+    32 workers          ~67 probes/s
+    64 workers          ~67 probes/s
+
+Decoder CPU is the ceiling: about 0.3 s per probe. Past 24 workers more
+processes only add scheduling overhead. On a real scan most addresses fail to
+connect or answer 404, so those probes finish in milliseconds and the rate is
+much higher. Bandwidth is 23 MB per live endpoint; a country scan needs either
+a good uplink or several `--shard` hosts.
 
 180 of those 190 ms are the pauses in the tail (40 ms after stage1, 7x20 ms in
 stage2), they disappear on a real link. The server is not the bottleneck there,

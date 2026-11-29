@@ -1,5 +1,28 @@
 # changelog
 
+## 0.3.0 (unreleased)
+
+- scan: replace fork-per-target with long-lived workers connected by
+  `SOCK_SEQPACKET`; results are written by the parent, so a crashed decoder
+  cannot lose or interleave a verdict
+- scan: `epoll` plus `signalfd` instead of a 5 ms tick loop
+- scan: smooth global rate limit capped at 10 tokens, `force=1` on every
+  request so one target costs one connect
+- scan: seeded permutation of the target space, `--shard k/n --seed S` for
+  multi-host runs
+- scan: `--country`, `--world`, `--exclude`, `--zone-dir`, `--refresh-zones`,
+  `--include-private`; ipdeny zones are cached, bogons are dropped, and mass
+  scans require `--authorized`
+- scan: merge overlapping ranges, drop the 16M target cap, store resume hashes
+  instead of URL strings
+- scan: three modes; `clients` and `services` print a link and instructions
+  when an IP scan cannot answer the question
+- scan: `--port` for bare IPs, `--contact` in User-Agent, absolute deadline,
+  128 KB reads, `AI_NUMERICHOST` for literals, SIGTERM drain, strict number
+  parsing, IPv6-with-port parsing
+- docs: English and Russian scan guides with speed numbers and a ZMap/masscan
+  pipeline
+
 ## 0.2.0
 
 - fix the client pool chunk boundary: `active_clients` could overflow by up to

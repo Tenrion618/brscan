@@ -1,27 +1,34 @@
 /*
- * brscan scan - probe a list of targets and write one verdict per target.
+ * brscan scan - probe targets and write one verdict per target.
  *
- * A probe is one HTTP request for the 23 MB stream. Each one runs in a forked
- * child: a vulnerable decoder copies past its ring buffer and dies, and the
- * child takes the wrecked heap with it instead of the scanner.
+ * Two shapes of target are supported. An explicit URL, or an IPv4 range whose
+ * addresses are turned into http://IP:PORT/oob?force=1. Ranges stay compact:
+ * one source entry holds 2^32 addresses, nothing is expanded up front.
  *
- * The stream only shows itself in its last bytes (the switch sits in the tail),
- * so the body has to be decoded all the way through. The verdict is the decoded
- * length: a patched decoder stops at 5 098 with code -17, a vulnerable one dies
- * around there and never returns, and a leak past 4 195 643 is enough on its own,
- * the connection is dropped right away then.
+ * Each target runs in a long-lived worker. The decoder is held by the worker
+ * process, so a vulnerable stream that walks off the ring buffer kills one
+ * worker and the parent respawns it. The verdict is the decoded length: a
+ * patched decoder stops at 5 098 with code -17, a vulnerable one dies around
+ * there, and a leak past 4 195 643 bytes is enough on its own.
  *
- *   brscan scan list.txt [--out f.jsonl] [--resume] [--rate n] [--conc n]
+ *   brscan scan targets.txt [-o f.jsonl] [--resume] [--rate n] [-c n]
+ *   brscan scan --country RU,DE [--world] [--exclude f] [--rate n]
+ *   brscan scan --mode clients|services
  *
- * Verdicts go to stdout and to --out as they finish. SIGINT stops the pool,
- * waits for what is in flight and keeps every line already written.
+ * The parent owns output and the resume set. Workers only report a result over
+ * a seqpacket socket, so a crash cannot lose a line or interleave JSON.
  */
 #define _GNU_SOURCE
 #include "scan.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
@@ -31,8 +38,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,51 +54,92 @@
 #define VULNMIN    (VULNLEN / 2)
 #define PATCHED    5098L
 #define PATCHTOL   64L
-#define TICK       5          // ms per loop pass when nothing else happens
 #define REPORTMS   2000
 #define URLMAX     2048
 #define HOSTMAX    300
 #define REQMAX     1400
+#define INBUF      (128 * 1024)
+#define TOKENCAP   10.0
+#define ZONEBASE   "https://www.ipdeny.com/ipblocks/data/countries/"
+#define ZONEALL    ZONEBASE "all-zones.tar.gz"
 
-// exit codes, the parent counts them
-#define R_VULN  0
-#define R_PATCH 1
-#define R_ERR   2
-
+enum { V_ERR = 0, V_VULN = 1, V_PATCH = 2 };
 enum { SRC_URL, SRC_RANGE };
+enum { MODE_SERVERS, MODE_CLIENTS, MODE_SERVICES };
+#define EPOLL_SIG 0xffffffffffffffffULL
 
 struct src {
     int kind;
-    char *url;             // SRC_URL, normalized and ready to send
-    uint32_t lo, hi;       // SRC_RANGE, host byte order
+    char *url;
+    uint32_t lo, hi;
     uint16_t port;
-    uint64_t start;        // targets before this block
+    uint64_t start;
     uint64_t n;
 };
 
 struct cfg {
     const char *out;
+    const char *zone_dir;
+    const char *contact;
     int outfd;
     int conc;
     int timeout;
-    int rate;              // probes per second, 0 - unlimited
+    int rate;
+    int port;
     int resume;
+    int mode;
+    int refresh;
+    int private_ok;
+    int authorized;
+    int dry_run;
+    uint64_t seed;
+    uint64_t cfrom, cto;
 };
 
 struct probe {
     char url[URLMAX];
-    char host[HOSTMAX];    // what the verdict line names
-    char target[HOSTMAX];  // connect host, brackets stripped
+    char host[HOSTMAX];
+    char target[HOSTMAX];
     int port;
-    int64_t t0;
-    int outfd;
+};
+
+struct task {
+    uint64_t idx;
+    struct probe p;
+};
+
+struct result {
+    uint64_t idx;
+    int verdict;
+    int code;
+    long decoded;
+};
+
+struct cidr {
+    uint32_t lo, hi;
+};
+
+struct worker {
+    pid_t pid;
+    int sock;
+    uint64_t cur;
+    int64_t cur_ms;
+    int busy;
 };
 
 static struct src *srcs;
 static size_t nsrc, capsrc;
+static struct cidr *excl;
+static size_t nexcl, capexcl;
 static uint64_t total, nextidx, done, nvuln, npatch, nerr, nskip, nloaded;
+static uint64_t map_mask;
+static int map_bits;
 static int nlive, stopping, fatal;
-static struct cfg cfg = { .conc = DEFCONC, .timeout = DEFTIMEOUT, .outfd = -1 };
+static struct cfg cfg = {
+    .conc = DEFCONC, .timeout = DEFTIMEOUT, .port = 80,
+    .mode = MODE_SERVERS, .outfd = -1
+};
+static struct worker *wrk;
 
 /* --------------------------------- utils --------------------------------- */
 
@@ -99,7 +150,7 @@ static int64_t nowms(void) {
 }
 
 static void say(const char *fmt, ...) {
-    char buf[512];
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof buf, fmt, ap);
@@ -107,7 +158,7 @@ static void say(const char *fmt, ...) {
     if (n > 0) (void)!write(2, buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1);
 }
 
-static void full_write(int fd, const void *buf, size_t n) {
+static int full_write(int fd, const void *buf, size_t n) {
     const char *p = buf;
     while (n) {
         ssize_t r = write(fd, p, n);
@@ -117,8 +168,21 @@ static void full_write(int fd, const void *buf, size_t n) {
             continue;
         }
         if (r < 0 && errno == EINTR) continue;
-        return;
+        return -1;
     }
+    return 0;
+}
+
+static int numval(const char *s, int lo, int hi, int dflt) {
+    if (!s || !*s) return dflt;
+    char *e;
+    errno = 0;
+    long v = strtol(s, &e, 10);
+    if (errno || e == s || *e || v < lo || v > hi) {
+        say("bad value \"%.40s\", expected %d..%d\n", s, lo, hi);
+        return -1;
+    }
+    return (int)v;
 }
 
 static uint64_t hashstr(const char *s) {
@@ -127,38 +191,46 @@ static uint64_t hashstr(const char *s) {
         h ^= (unsigned char)*s;
         h *= 1099511628211ULL;
     }
-    return h;
+    return h ? h : 1;
+}
+
+static void local_ip(char *buf, size_t cap) {
+    struct ifaddrs *ifas, *a;
+    snprintf(buf, cap, "192.168.1.1");
+    if (getifaddrs(&ifas)) return;
+    for (a = ifas; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        if (a->ifa_flags & IFF_LOOPBACK) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)a->ifa_addr;
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, cap)) break;
+    }
+    freeifaddrs(ifas);
 }
 
 /* ------------------------------- resume set ------------------------------ */
 
-static char **rtab;
+static uint64_t *rtab;
 static size_t rmask;
 
-static void rset_add(const char *url) {
-    uint64_t h = hashstr(url);
+static void rset_add(uint64_t h) {
+    if (!rtab) return;
     for (size_t k = 0; k < 32; k++) {
         size_t i = (h + k) & rmask;
-        if (!rtab[i]) {
-            rtab[i] = strdup(url);
-            return;
-        }
-        if (!strcmp(rtab[i], url)) return;
+        if (!rtab[i]) { rtab[i] = h; return; }
+        if (rtab[i] == h) return;
     }
 }
 
-static int rset_has(const char *url) {
+static int rset_has(uint64_t h) {
     if (!rtab) return 0;
-    uint64_t h = hashstr(url);
     for (size_t k = 0; k < 32; k++) {
         size_t i = (h + k) & rmask;
         if (!rtab[i]) return 0;
-        if (!strcmp(rtab[i], url)) return 1;
+        if (rtab[i] == h) return 1;
     }
     return 0;
 }
 
-// a json line carries the url unescaped apart from \/ and \"
 static int unescape(char *s) {
     char *o = s;
     for (char *p = s; *p; p++) {
@@ -177,8 +249,7 @@ static int rset_load(const char *path) {
     }
     char *line = NULL;
     size_t cap = 0, want = 1 << 10;
-    ssize_t n;
-    while ((n = getline(&line, &cap, f)) > 0) want++;
+    while (getline(&line, &cap, f) > 0) want++;
     rewind(f);
 
     rmask = 1;
@@ -190,7 +261,7 @@ static int rset_load(const char *path) {
         fclose(f);
         return -1;
     }
-    while ((n = getline(&line, &cap, f)) > 0) {
+    while (getline(&line, &cap, f) > 0) {
         char *p = strstr(line, "\"url\":\"");
         if (!p) continue;
         p += 7;
@@ -198,7 +269,7 @@ static int rset_load(const char *path) {
         if (!e) continue;
         *e = 0;
         unescape(p);
-        rset_add(p);
+        rset_add(hashstr(p));
         nloaded++;
     }
     free(line);
@@ -206,11 +277,96 @@ static int rset_load(const char *path) {
     return 0;
 }
 
+/* ------------------------------- exclusions ------------------------------ */
+
+static void add_excl(uint32_t lo, uint32_t hi) {
+    if (nexcl == capexcl) {
+        size_t cap = capexcl ? capexcl * 2 : 64;
+        struct cidr *e = realloc(excl, cap * sizeof *e);
+        if (!e) { fatal = 1; return; }
+        excl = e;
+        capexcl = cap;
+    }
+    excl[nexcl].lo = lo;
+    excl[nexcl].hi = hi;
+    nexcl++;
+}
+
+static int cidr_cmp(const void *a, const void *b) {
+    const struct cidr *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    return 0;
+}
+
+static const struct cidr bogons[] = {
+    { 0x00000000u, 0x00ffffffu }, { 0x0a000000u, 0x0affffffu },
+    { 0x64400000u, 0x647fffffu }, { 0x7f000000u, 0x7fffffffu },
+    { 0xa9fe0000u, 0xa9feffffu }, { 0xac100000u, 0xac1fffffu },
+    { 0xc0000000u, 0xc00000ffu }, { 0xc0000200u, 0xc00002ffu },
+    { 0xc0586300u, 0xc05863ffu }, { 0xc0a80000u, 0xc0a8ffffu },
+    { 0xc6120000u, 0xc613ffffu }, { 0xc6336400u, 0xc63364ffu },
+    { 0xcb007100u, 0xcb0071ffu }, { 0xe0000000u, 0xefffffffu },
+    { 0xf0000000u, 0xffffffffu },
+};
+
+static void add_bogons(void) {
+    for (size_t i = 0; i < sizeof bogons / sizeof *bogons; i++)
+        add_excl(bogons[i].lo, bogons[i].hi);
+}
+
+static int parse_cidr(const char *s, uint32_t *lo, uint32_t *hi) {
+    char ip[64];
+    const char *slash = strchr(s, '/');
+    if (!slash || (size_t)(slash - s) >= sizeof ip) return -1;
+    memcpy(ip, s, (size_t)(slash - s));
+    ip[slash - s] = 0;
+    char *end;
+    errno = 0;
+    long bits = strtol(slash + 1, &end, 10);
+    if (errno || end == slash + 1 || *end || bits < 0 || bits > 32) return -1;
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) return -1;
+    uint32_t mask = bits ? 0xffffffffu << (32 - bits) : 0;
+    uint32_t v = ntohl(a.s_addr) & mask;
+    *lo = v;
+    *hi = v | ~mask;
+    return 0;
+}
+
+static int load_exclusions(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); return -1; }
+    char *line = NULL;
+    size_t cap = 0;
+    long no = 0;
+    int rc = 0;
+    while (getline(&line, &cap, f) > 0) {
+        no++;
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        char *e = s + strlen(s);
+        while (e > s && strchr(" \t\r\n", e[-1])) e--;
+        *e = 0;
+        uint32_t lo, hi;
+        if (parse_cidr(s, &lo, &hi)) {
+            say("exclude line %ld: cannot parse \"%.60s\"\n", no, s);
+            rc = -1;
+            continue;
+        }
+        add_excl(lo, hi);
+    }
+    free(line);
+    fclose(f);
+    return rc;
+}
+
 /* -------------------------------- targets -------------------------------- */
 
 static int add_src(int kind, const char *url, uint32_t lo, uint32_t hi, int port) {
-    if (total > (1ull << 24)) {
-        say("more than 16M targets, split the list\n");
+    if (total > (1ull << 33)) {
+        say("too many targets, split the list\n");
         return -1;
     }
     if (nsrc == capsrc) {
@@ -239,7 +395,18 @@ static int add_src(int kind, const char *url, uint32_t lo, uint32_t hi, int port
     return 0;
 }
 
-// index -> source block, the blocks are cumulative
+static void add_range_split(uint32_t lo, uint32_t hi, int port) {
+    uint32_t cur = lo;
+    for (size_t i = 0; i < nexcl && cur <= hi; i++) {
+        if (excl[i].hi < cur) continue;
+        if (excl[i].lo > hi) break;
+        if (excl[i].lo > cur) add_src(SRC_RANGE, NULL, cur, excl[i].lo - 1, port);
+        if (excl[i].hi == 0xffffffffu) return;
+        if (excl[i].hi >= cur) cur = excl[i].hi + 1;
+    }
+    if (cur <= hi) add_src(SRC_RANGE, NULL, cur, hi, port);
+}
+
 static struct src *src_of(uint64_t idx) {
     size_t lo = 0, hi = nsrc - 1;
     while (lo < hi) {
@@ -250,29 +417,6 @@ static struct src *src_of(uint64_t idx) {
     return &srcs[lo];
 }
 
-// "a.b.c.d/x" -> first and last address of the prefix, bits outside it off
-static int cidr(const char *s, uint32_t *lo, uint32_t *hi) {
-    char ip[64];
-    const char *slash = strchr(s, '/');
-    if (!slash || (size_t)(slash - s) >= sizeof ip) return -1;
-    memcpy(ip, s, (size_t)(slash - s));
-    ip[slash - s] = 0;
-    char *end = NULL;
-    long bits = strtol(slash + 1, &end, 10);
-    if (end == slash + 1 || bits < 0 || bits > 32) return -1;
-    struct in_addr a;
-    if (inet_pton(AF_INET, ip, &a) != 1) return -1;
-    uint32_t mask = bits ? 0xffffffffu << (32 - bits) : 0;
-    uint32_t v = ntohl(a.s_addr) & mask;
-    *lo = v;
-    *hi = v | ~mask;
-    return 0;
-}
-
-/*
- * "a.b.c.d/x[:port]" or "a.b.c.d-e.f.g.h[:port]". The port may sit behind
- * either end of a range, ":p" is taken off the last one first.
- */
 static int add_range(const char *s) {
     char buf[128];
     size_t sl = strlen(s);
@@ -280,29 +424,28 @@ static int add_range(const char *s) {
     memcpy(buf, s, sl);
     buf[sl] = 0;
 
-    // a colon introduces a port when digits run from it to a delimiter
     int port = 0;
     for (char *c = strchr(buf, ':'); c; c = strchr(buf, ':')) {
         char *d = c + 1;
         while (*d >= '0' && *d <= '9') d++;
         if (d == c + 1 || !(*d == 0 || *d == '-' || *d == '/' || *d == ':')) return -1;
-        int p = atoi(c + 1);
+        int p = numval(c + 1, 1, 65535, 0);
+        if (p < 0) return -1;
         if (port && p != port) return -1;
         port = p;
         memmove(c, d, strlen(d) + 1);
     }
-    if (!port) port = 80;
-    if (port < 1 || port > 65535) return -1;
+    if (!port) port = cfg.port;
 
     uint32_t lo, hi;
     char *dash = strchr(buf, '-');
     if (strchr(buf, '/')) {
-        if (cidr(buf, &lo, &hi)) return -1;
+        if (parse_cidr(buf, &lo, &hi)) return -1;
     } else if (dash) {
         struct in_addr a, b;
         *dash = 0;
-        if (inet_pton(AF_INET, buf, &a) != 1) return -1;
-        if (inet_pton(AF_INET, dash + 1, &b) != 1) return -1;
+        if (inet_pton(AF_INET, buf, &a) != 1 || inet_pton(AF_INET, dash + 1, &b) != 1)
+            return -1;
         lo = ntohl(a.s_addr);
         hi = ntohl(b.s_addr);
         if (lo > hi) return -1;
@@ -311,14 +454,10 @@ static int add_range(const char *s) {
         if (inet_pton(AF_INET, buf, &a) != 1) return -1;
         lo = hi = ntohl(a.s_addr);
     }
-    return add_src(SRC_RANGE, NULL, lo, hi, port);
+    add_range_split(lo, hi, port);
+    return 0;
 }
 
-/*
- * One input line. Either an explicit http url, kept as written apart from the
- * path default, or an ip range that expands to /oob. The probe route wants
- * force=1, otherwise the server dedupes a repeat of the same client to 204.
- */
 static int add_line(const char *line) {
     char buf[URLMAX], out[URLMAX];
     snprintf(buf, sizeof buf, "%s", line);
@@ -336,8 +475,18 @@ static int add_line(const char *line) {
     if (*s == '[') {
         const char *rb = strchr(s, ']');
         if (!rb) return -1;
-        hl = (size_t)(rb - s) + 1;
-        path = rb + 1;
+        const char *after = rb + 1;
+        if (*after == ':') {
+            char *e;
+            long p = strtol(after + 1, &e, 10);
+            if (e == after + 1 || p < 1 || p > 65535) return -1;
+            while (*e && *e != '/' && *e != '?') e++;
+            path = e;
+            hl = (size_t)(rb - s) + 1;
+        } else {
+            hl = (size_t)(rb - s) + 1;
+            path = after;
+        }
     } else {
         const char *sl = strpbrk(s, "/?");
         hl = sl ? (size_t)(sl - s) : strlen(s);
@@ -351,37 +500,228 @@ static int add_line(const char *line) {
         snprintf(out, sizeof out, "http://%s/oob?force=1", host);
     } else if (strchr(path, '?')) {
         snprintf(out, sizeof out, "http://%s%s", host, path);
+        if (!strstr(out, "force=")) snprintf(out + strlen(out),
+            sizeof out - strlen(out), "&force=1");
     } else {
         snprintf(out, sizeof out, "http://%s%s?force=1", host, path);
     }
     return add_src(SRC_URL, out, 0, 0, 80);
 }
 
+static int src_cmp(const void *a, const void *b) {
+    const struct src *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    if (x->port != y->port) return x->port < y->port ? -1 : 1;
+    return 0;
+}
+
+/*
+ * Overlapping country zones are common. Merge ranges before the run so one
+ * address never costs two 23 MB probes.
+ */
+static void normalize_sources(void) {
+    if (!nsrc) return;
+    size_t nurl = 0, nrange = 0;
+    for (size_t i = 0; i < nsrc; i++)
+        if (srcs[i].kind == SRC_URL) nurl++; else nrange++;
+
+    struct src *r = calloc(nrange ? nrange : 1, sizeof *r);
+    if (!r) return;
+    size_t k = 0;
+    for (size_t i = 0; i < nsrc; i++)
+        if (srcs[i].kind == SRC_RANGE) r[k++] = srcs[i];
+    qsort(r, k, sizeof *r, src_cmp);
+
+    size_t m = 0;
+    for (size_t i = 0; i < k; i++) {
+        if (m && r[m - 1].port == r[i].port && r[i].lo <= r[m - 1].hi) {
+            if (r[i].hi > r[m - 1].hi) r[m - 1].hi = r[i].hi;
+            continue;
+        }
+        if (m != i) r[m++] = r[i]; else m++;
+    }
+
+    struct src *all = calloc(nurl + m ? nurl + m : 1, sizeof *all);
+    if (!all) { free(r); return; }
+    k = 0;
+    for (size_t i = 0; i < nsrc; i++)
+        if (srcs[i].kind == SRC_URL) all[k++] = srcs[i];
+    for (size_t i = 0; i < m; i++) all[k++] = r[i];
+
+    uint64_t at = 0;
+    for (size_t i = 0; i < k; i++) {
+        all[i].start = at;
+        all[i].n = all[i].kind == SRC_URL ? 1 :
+            (uint64_t)all[i].hi - all[i].lo + 1;
+        at += all[i].n;
+    }
+    for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
+    free(srcs);
+    srcs = all;
+    nsrc = k;
+    capsrc = k;
+    total = at;
+    free(r);
+}
+
 static int load_list(const char *path) {
     FILE *f = fopen(path, "r");
-    if (!f) {
-        perror(path);
-        return -1;
-    }
+    if (!f) { perror(path); return -1; }
     char *line = NULL;
     size_t cap = 0;
-    ssize_t n;
     long no = 0;
     int rc = 0;
-    while ((n = getline(&line, &cap, f)) > 0) {
+    while (getline(&line, &cap, f) > 0) {
         no++;
         if (line[0] == '#' || line[0] == '\n') continue;
         if (add_line(line)) {
             say("line %ld: cannot parse \"%.60s\"\n", no, line);
-            continue;
-        }
-        if (total > (1ull << 24)) {
             rc = -1;
-            break;
         }
     }
     free(line);
     fclose(f);
+    return rc;
+}
+
+static int load_zone_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); return -1; }
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+    while (getline(&line, &cap, f) > 0) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        char *e = s + strlen(s);
+        while (e > s && strchr(" \t\r\n", e[-1])) e--;
+        *e = 0;
+        if (add_range(s)) {
+            say("zone %s: cannot parse \"%.60s\"\n", path, s);
+            rc = -1;
+        }
+    }
+    free(line);
+    fclose(f);
+    return rc;
+}
+
+static int run_cmd(char *const av[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (!pid) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            close(devnull);
+        }
+        execvp(av[0], av);
+        _exit(127);
+    }
+    int st;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void mkdir_p(const char *path) {
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(buf, 0755) && errno != EEXIST) return;
+        *p = '/';
+    }
+    (void)!mkdir(buf, 0755);
+}
+
+static const char *zone_dir(void) {
+    if (cfg.zone_dir) return cfg.zone_dir;
+    const char *home = getenv("HOME");
+    static char buf[512];
+    if (home) snprintf(buf, sizeof buf, "%s/.cache/brscan/zones", home);
+    else snprintf(buf, sizeof buf, "brscan-zones");
+    return buf;
+}
+
+static int fetch_file(const char *url, const char *path, int timeout) {
+    char t[16], cmd[64];
+    snprintf(t, sizeof t, "%d", timeout);
+    snprintf(cmd, sizeof cmd, "--max-time=%s", t);
+    char *av[] = { (char *)"curl", (char *)"-fsSL", cmd, (char *)url,
+                   (char *)"-o", (char *)path, NULL };
+    int rc = run_cmd(av);
+    if (rc) say("cannot download %s (curl exit %d)\n", url, rc);
+    return rc;
+}
+
+static int zone_available(const char *path) {
+    struct stat st;
+    return !stat(path, &st) && st.st_size > 0;
+}
+
+static int ensure_zone(const char *cc, char *path, size_t cap) {
+    snprintf(path, cap, "%s/%s.zone", zone_dir(), cc);
+    if (!cfg.refresh && zone_available(path)) return 0;
+    char url[512];
+    snprintf(url, sizeof url, ZONEBASE "%s.zone", cc);
+    return fetch_file(url, path, 30);
+}
+
+static int load_countries(const char *list, int world) {
+    const char *dir = zone_dir();
+    mkdir_p(dir);
+    if (world) {
+        char arc[512];
+        snprintf(arc, sizeof arc, "%s/all-zones.tar.gz", dir);
+        if (cfg.refresh || !zone_available(arc)) {
+            if (fetch_file(ZONEALL, arc, 120)) return -1;
+            char *av[] = { (char *)"tar", (char *)"-xzf", arc, (char *)"-C",
+                           (char *)dir, NULL };
+            if (run_cmd(av)) {
+                say("cannot unpack %s, install tar or fetch %s by hand\n", arc, ZONEALL);
+                return -1;
+            }
+        }
+        DIR *d = opendir(dir);
+        if (!d) { perror(dir); return -1; }
+        struct dirent *de;
+        int rc = 0;
+        while ((de = readdir(d))) {
+            size_t l = strlen(de->d_name);
+            if (l < 6 || strcmp(de->d_name + l - 5, ".zone")) continue;
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+            if (load_zone_file(path)) rc = -1;
+        }
+        closedir(d);
+        return rc;
+    }
+
+    char copy[512], *p;
+    snprintf(copy, sizeof copy, "%s", list);
+    int rc = 0;
+    for (p = strtok(copy, ","); p; p = strtok(NULL, ",")) {
+        char cc[8];
+        size_t l = strlen(p);
+        if (l != 2 || !((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) ||
+            !((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z'))) {
+            say("bad country code \"%.20s\"\n", p);
+            return -1;
+        }
+        cc[0] = (char)tolower((unsigned char)p[0]);
+        cc[1] = (char)tolower((unsigned char)p[1]);
+        cc[2] = 0;
+        char path[512];
+        if (ensure_zone(cc, path, sizeof path)) {
+            say("fetch %s by hand, then rerun with --zone-dir\n", ZONEBASE);
+            return -1;
+        }
+        if (load_zone_file(path)) rc = -1;
+    }
     return rc;
 }
 
@@ -397,67 +737,72 @@ static void build(uint64_t idx, struct probe *p) {
         snprintf(p->url, sizeof p->url, "http://%s:%u/oob?force=1", ip, s->port);
     }
 
-    // the authority is what the verdict line names, port included
     const char *as = p->url + 7;
     size_t al = strcspn(as, "/?");
     if (al >= sizeof p->host) al = sizeof p->host - 1;
     memcpy(p->host, as, al);
     p->host[al] = 0;
 
-    // cut the port off into target, the verdict line keeps it in host
     size_t he = al;
     char *colon = *p->host == '[' ? strstr(p->host, "]:") : strchr(p->host, ':');
     p->port = 80;
     if (colon) {
         int off = *colon == ']' ? 2 : 1;
-        if (colon[off]) p->port = atoi(colon + off);
-        he = (size_t)(colon - p->host);
+        if (colon[off]) p->port = numval(colon + off, 1, 65535, 80);
+        he = (size_t)(colon - p->host) + (size_t)(*colon == ']');
     }
     if (he > 1 && p->host[0] == '[' && p->host[he - 1] == ']') {
         memcpy(p->target, p->host + 1, he - 2);
         p->target[he - 2] = 0;
     } else {
-        memcpy(p->target, p->host, he < sizeof p->target ? he : sizeof p->target - 1);
-        p->target[he < sizeof p->target ? he : sizeof p->target - 1] = 0;
+        size_t n = he < sizeof p->target ? he : sizeof p->target - 1;
+        memcpy(p->target, p->host, n);
+        p->target[n] = 0;
     }
     if (p->port < 1 || p->port > 65535) p->port = 80;
 }
 
-/* -------------------------------- the probe ------------------------------ */
-
-static struct probe *gp;                       // for the crash handler
-static long leaked;                            // bytes decoded, for the handler
-
-static void emit(const char *verdict, int rc, long len, int code) {
-    int64_t ms = nowms() - gp->t0;
-    char line[HOSTMAX + 64], js[2 * URLMAX + 512], esc[2 * URLMAX];
-    int n = snprintf(line, sizeof line, "%s %s %lld\n", gp->host, verdict,
-                     (long long)ms);
-    if (n > 0) full_write(1, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
-
-    size_t o = 0;
-    for (const char *p = gp->url; *p && o + 3 < sizeof esc; p++) {
-        if (*p == '"' || *p == '\\') esc[o++] = '\\';
-        if (*p == '/') esc[o++] = '\\';
-        esc[o++] = *p;
-    }
-    esc[o] = 0;
-    n = snprintf(js, sizeof js,
-        "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%lld,"
-        "\"len\":%ld,\"err\":%d}\n", gp->host, esc, verdict, (long long)ms, len, code);
-    if (n > 0 && gp->outfd > 0)
-        full_write(gp->outfd, js, (size_t)n < sizeof js ? (size_t)n : sizeof js - 1);
-    _exit(rc);
+/*
+ * A sequential counter would walk subnets in order and look like a sweep.
+ * The low bits of an odd multiply plus xorshifts are a bijection on 2^k, so
+ * cycle walking gives a uniform permutation of [0,total) without a table.
+ * Shards take disjoint counter ranges; all of them must use the same seed.
+ */
+static uint64_t permute(uint64_t x) {
+    x &= map_mask;
+    x = (x * 0x9e3779b97f4a7c15ULL) & map_mask;
+    if (map_bits > 1) x ^= x >> 1;
+    if (map_bits > 3) x ^= x >> 3;
+    x = (x * 0xbf58476d1ce4e5b9ULL) & map_mask;
+    if (map_bits > 2) x ^= x >> 2;
+    return (x + cfg.seed) & map_mask;
 }
 
-/*
- * A vulnerable decoder walks off the ring buffer inside the call and takes the
- * process with it. Whatever was decoded by then is the leak.
- */
+static uint64_t mapidx(uint64_t c) {
+    uint64_t x = permute(c) & map_mask;
+    while (x >= total) x = permute(x) & map_mask;
+    return x;
+}
+
+/* -------------------------------- the probe ------------------------------ */
+
+static int g_sock = -1;
+static struct result *g_cur;
+static long leaked;
+
+static void send_result(void) {
+    if (g_sock >= 0 && g_cur)
+        (void)!send(g_sock, g_cur, sizeof *g_cur, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
 static void on_crash(int sig) {
     (void)sig;
-    if (leaked < 5000) emit("inconclusive", R_ERR, leaked, 0);
-    emit("vuln", R_VULN, leaked, 0);
+    if (!g_cur) _exit(1);
+    g_cur->decoded = leaked;
+    g_cur->verdict = leaked < 5000 ? V_ERR : V_VULN;
+    g_cur->code = 0;
+    send_result();
+    _exit(0);
 }
 
 static int wait_ev(int fd, short ev, int64_t dl) {
@@ -475,12 +820,18 @@ static int wait_ev(int fd, short ev, int64_t dl) {
 static int dial(const char *host, int port, int64_t dl) {
     char ps[8];
     snprintf(ps, sizeof ps, "%d", port);
-
     struct addrinfo hints, *ai = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, ps, &hints, &ai)) return -1;
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1)
+        hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(host, ps, &hints, &ai)) {
+        if (getenv("BRSCAN_DEBUG")) say("dial %s: getaddrinfo failed\n", host);
+        return -1;
+    }
 
     int fd = -1;
     for (struct addrinfo *a = ai; a && fd < 0; a = a->ai_next) {
@@ -488,10 +839,12 @@ static int dial(const char *host, int port, int64_t dl) {
         if (fd < 0) continue;
         int r = connect(fd, a->ai_addr, a->ai_addrlen);
         if (!r) break;
+        if (getenv("BRSCAN_DEBUG")) say("dial %s: connect %d errno %d\n", host, r, errno);
         if (errno == EINPROGRESS && !wait_ev(fd, POLLOUT, dl)) {
             int err = 0;
             socklen_t el = sizeof err;
             if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err) break;
+            if (getenv("BRSCAN_DEBUG")) say("dial %s: so_error %d\n", host, err);
         }
         close(fd);
         fd = -1;
@@ -502,20 +855,18 @@ static int dial(const char *host, int port, int64_t dl) {
 
 struct in {
     int fd;
-    unsigned char buf[65536];
+    unsigned char *buf;
     size_t pos, len;
     int64_t dl;
 };
 
-// 0 - data, 1 - eof, -1 - timeout or error. Every read pushes the deadline.
 static int fill(struct in *in) {
     if (in->pos < in->len) return 0;
     for (;;) {
-        ssize_t r = read(in->fd, in->buf, sizeof in->buf);
+        ssize_t r = read(in->fd, in->buf, INBUF);
         if (r > 0) {
             in->pos = 0;
             in->len = (size_t)r;
-            in->dl = nowms() + cfg.timeout * 1000L;
             return 0;
         }
         if (!r) return 1;
@@ -528,7 +879,6 @@ static int fill(struct in *in) {
     }
 }
 
-// returns the line length without the CRLF, -1 when the peer is gone
 static int read_line(struct in *in, char *out, size_t cap) {
     size_t o = 0;
     for (;;) {
@@ -545,375 +895,620 @@ static int read_line(struct in *in, char *out, size_t cap) {
     }
 }
 
-struct verdict {
-    long decoded;
-    int code;
-    int ended;
-};
-
-
-// 1 - the probe is decided, 0 - feed me more
 static int feed(BrotliDecoderState *st, const unsigned char *in, size_t n,
-                struct verdict *v) {
+                long *decoded, int *code) {
     static unsigned char out[65536];
     size_t off = 0;
     for (;;) {
         size_t in_avail = n - off, out_avail = sizeof out;
         const unsigned char *ip = in + off;
         unsigned char *op = out;
-        BrotliDecoderResult r =
-            BrotliDecoderDecompressStream(st, &in_avail, &ip, &out_avail, &op, NULL);
+        BrotliDecoderResult r = BrotliDecoderDecompressStream(
+            st, &in_avail, &ip, &out_avail, &op, NULL);
         off = n - in_avail;
-        v->decoded += (long)(sizeof out - out_avail);
-        leaked = v->decoded;
+        *decoded += (long)(sizeof out - out_avail);
+        leaked = *decoded;
         if (r == BROTLI_DECODER_RESULT_ERROR) {
-            v->code = BrotliDecoderGetErrorCode(st);
+            *code = BrotliDecoderGetErrorCode(st);
             return 1;
         }
-        if (r == BROTLI_DECODER_RESULT_SUCCESS) {
-            v->ended = 1;
-            return 1;
-        }
-        if (v->decoded > VULNMIN) return 1;   // leaked enough, drop the connection
-        // a small input can decode into much more than one output buffer
+        if (r == BROTLI_DECODER_RESULT_SUCCESS) return 1;
+        if (*decoded > VULNMIN) return 1;
         if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT && out_avail < sizeof out)
             continue;
         if (off == n) return 0;
     }
 }
 
-/*
- * Decodes the body. Chunked is what the server speaks, a content length works
- * too and a bare EOF framed body is the last resort. -1 - transport failure.
- */
 static int read_body(struct in *in, BrotliDecoderState *st, int chunked,
-                     long clen, struct verdict *v) {
+                     long clen, long *decoded, int *code) {
     char line[160];
-
+    int ended = 0;
     for (;;) {
         if (chunked) {
             if (read_line(in, line, sizeof line) < 0) return -1;
-            long size = strtol(line, NULL, 16);
-            if (size <= 0) {                       // last chunk, then the trailer
+            char *e;
+            errno = 0;
+            long size = strtol(line, &e, 16);
+            if (errno || e == line || size < 0) return -1;
+            if (!size) {
                 while (read_line(in, line, sizeof line) > 0) ;
-                v->ended = 1;
-                return 0;
+                ended = 1;
+                break;
             }
             while (size > 0) {
                 if (in->pos == in->len && fill(in)) return -1;
                 size_t take = in->len - in->pos;
                 if (take > (size_t)size) take = (size_t)size;
-                int stop = feed(st, in->buf + in->pos, take, v);
+                int stop = feed(st, in->buf + in->pos, take, decoded, code);
                 in->pos += take;
                 size -= (long)take;
-                if (stop) return 0;
+                if (stop) { ended = 1; break; }
             }
-            if (read_line(in, line, sizeof line) < 0) return -1;   // CRLF
+            if (ended) break;
+            if (read_line(in, line, sizeof line) < 0) return -1;
         } else if (clen >= 0) {
-            if (!clen) {
-                v->ended = 1;
-                return 0;
-            }
+            if (!clen) { ended = 1; break; }
             if (in->pos == in->len && fill(in)) return -1;
             size_t take = in->len - in->pos;
             if (take > (size_t)clen) take = (size_t)clen;
-            int stop = feed(st, in->buf + in->pos, take, v);
+            int stop = feed(st, in->buf + in->pos, take, decoded, code);
             in->pos += take;
             clen -= (long)take;
-            if (stop) return 0;
+            if (stop) { ended = 1; break; }
         } else {
-            if (fill(in)) {
-                v->ended = 1;
-                return 0;
-            }
+            if (fill(in)) { ended = 1; break; }
             size_t have = in->len - in->pos;
-            if (feed(st, in->buf + in->pos, have, v)) return 0;
+            if (feed(st, in->buf + in->pos, have, decoded, code)) { ended = 1; break; }
             in->pos = in->len;
         }
     }
+    return ended ? 0 : -1;
 }
 
-static void child_main(void) {
+static void probe_one(const struct probe *p, struct result *r) {
+    int64_t dl = nowms() + (int64_t)cfg.timeout * 1000;
+    const char *why = "decoder";
+    unsigned char *buf = malloc(INBUF);
+    if (!buf) return;                       /* stays error */
+    BrotliDecoderState *st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+    if (!st) { free(buf); return; }
+    leaked = 0;
+
+    char path[URLMAX], req[REQMAX];
+    const char *slash = strchr(p->url + 7, '/');
+    snprintf(path, sizeof path, "%s", slash ? slash : "/oob?force=1");
+    int rl = snprintf(req, sizeof req,
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: brscan/0.2 (%s)\r\n"
+        "Accept-Encoding: br\r\nConnection: close\r\n\r\n",
+        path, p->host, cfg.contact ? cfg.contact : "no-contact");
+    if (rl <= 0 || (size_t)rl >= sizeof req) { why = "request"; goto done; }
+
+    int fd = dial(p->target, p->port, dl);
+    if (fd < 0) { why = "connect"; goto done; }
+    if (send(fd, req, (size_t)rl, MSG_NOSIGNAL) != rl) {
+        why = "send"; close(fd); goto done;
+    }
+
+    struct in in = { .fd = fd, .buf = buf, .pos = 0, .len = 0, .dl = dl };
+    char line[512];
+    if (read_line(&in, line, sizeof line) < 0) {
+        why = "status"; close(fd); goto done;
+    }
+    int status = strlen(line) > 9 ? atoi(line + 9) : 0;
+    long clen = -1;
+    int chunked = 0;
+    while (read_line(&in, line, sizeof line) > 0) {
+        if (!strncasecmp(line, "transfer-encoding:", 18) && strcasestr(line, "chunked"))
+            chunked = 1;
+        else if (!strncasecmp(line, "content-length:", 15))
+            clen = atol(line + 15);
+    }
+    if (status != 200 || (!chunked && clen < 0)) {
+        why = "headers"; close(fd); goto done;
+    }
+    if (read_body(&in, st, chunked, clen, &r->decoded, &r->code)) why = "body";
+    close(fd);
+
+    if (r->decoded > VULNMIN) r->verdict = V_VULN;
+    else if (r->code == BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH ||
+             (r->decoded >= PATCHED - PATCHTOL && r->decoded <= PATCHED + PATCHTOL))
+        r->verdict = V_PATCH;
+done:
+    if (getenv("BRSCAN_DEBUG") && r->verdict == V_ERR)
+        say("%s: %s (decoded %ld, code %d)\n", p->host, why, r->decoded, r->code);
+    BrotliDecoderDestroyInstance(st);
+    free(buf);
+    leaked = r->decoded;
+}
+
+/* -------------------------------- the pool ------------------------------- */
+
+static void worker_main(int sock) {
+    g_sock = sock;
     static char altstack[65536];
     stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
     sigaltstack(&ss, NULL);
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_handler = on_crash;
-    act.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
+    act.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESETHAND | SA_RESTART;
     sigaction(SIGSEGV, &act, NULL);
     sigaction(SIGBUS, &act, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    struct verdict v = { 0, 0, 0 };
-    BrotliDecoderState *st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-    if (!st) { emit("error", R_ERR, 0, 0); return; }
-
-    char url[URLMAX], path[URLMAX], req[REQMAX];
-    snprintf(url, sizeof url, "%s", gp->url);
-
-    // 204 - the server screened us out, a second try forces the probe
-    for (int attempt = 0; attempt < 2; attempt++) {
-        const char *slash = strchr(url + 7, '/');
-        snprintf(path, sizeof path, "%s", slash ? slash : "/oob?force=1");
-
-        int rl = snprintf(req, sizeof req,
-            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: brscan\r\n"
-            "Accept-Encoding: br\r\nConnection: close\r\n\r\n", path, gp->host);
-        if (rl <= 0 || (size_t)rl >= sizeof req) emit("error", R_ERR, 0, 0);
-
-        int fd = dial(gp->target, gp->port, nowms() + cfg.timeout * 1000L);
-        if (fd < 0) emit("error", R_ERR, 0, 0);
-        if (send(fd, req, (size_t)rl, 0) != rl) {
-            close(fd);
-            emit("error", R_ERR, 0, 0);
-        }
-
-        struct in in;
-        memset(&in, 0, sizeof in);
-        in.fd = fd;
-        in.dl = nowms() + cfg.timeout * 1000L;
-
-        char line[512];
-        if (read_line(&in, line, sizeof line) < 0) {
-            close(fd);
-            emit("error", R_ERR, 0, 0);
-        }
-        int status = strlen(line) > 9 ? atoi(line + 9) : 0;
-        long clen = -1;
-        int chunked = 0;
-        while (read_line(&in, line, sizeof line) > 0) {
-            if (!strncasecmp(line, "transfer-encoding:", 18) && strcasestr(line, "chunked"))
-                chunked = 1;
-            else if (!strncasecmp(line, "content-length:", 15))
-                clen = atol(line + 15);
-        }
-
-        if (status == 204 && !attempt) {
-            close(fd);
-            snprintf(url + strlen(url), sizeof url - strlen(url), "%sforce=1",
-                     strchr(url, '?') ? "&" : "?");
-            continue;
-        }
-        if (status != 200 || (!chunked && clen < 0)) {
-            close(fd);
-            emit("error", R_ERR, v.decoded, 0);
-        }
-        read_body(&in, st, chunked, clen, &v);
-        close(fd);
-        break;
+    for (;;) {
+        struct task t;
+        ssize_t n = recv(sock, &t, sizeof t, MSG_WAITALL);
+        if (n != (ssize_t)sizeof t) break;
+        struct result r;
+        memset(&r, 0, sizeof r);
+        r.idx = t.idx;
+        g_cur = &r;
+        probe_one(&t.p, &r);
+        if (send(sock, &r, sizeof r, MSG_NOSIGNAL) != (ssize_t)sizeof r) break;
+        g_cur = NULL;
     }
-
-    BrotliDecoderDestroyInstance(st);
-    if (v.code == BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH)
-        emit("patched", R_PATCH, v.decoded, v.code);
-    if (v.decoded > VULNMIN) emit("vuln", R_VULN, v.decoded, v.code);
-    if (v.ended && v.decoded >= PATCHED - PATCHTOL && v.decoded <= PATCHED + PATCHTOL)
-        emit("patched", R_PATCH, v.decoded, v.code);
-    emit("error", R_ERR, v.decoded, v.code);
+    _exit(0);
 }
 
-/* -------------------------------- the pool ------------------------------- */
-
-static int spawn(const struct probe *p) {
-    struct probe *slot = malloc(sizeof *slot);     // the child takes a copy
-    if (!slot) return -1;
-    *slot = *p;
-    slot->t0 = nowms();
-    slot->outfd = cfg.outfd;
-    fflush(stdout);
+static int spawn_worker(int slot, int epfd) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) return -1;
+    int sz = 1 << 20;
+    (void)!setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    (void)!setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
 
     pid_t pid = fork();
     if (pid < 0) {
-        perror("fork");
-        free(slot);
+        close(sv[0]);
+        close(sv[1]);
         return -1;
     }
     if (!pid) {
-        struct probe mine = *slot;               // the parent frees its copy
-        gp = &mine;
-        child_main();
+        close(sv[0]);
+        worker_main(sv[1]);
     }
-    free(slot);
-    gp = NULL;
+    close(sv[1]);
+    wrk[slot].pid = pid;
+    wrk[slot].sock = sv[0];
+    wrk[slot].busy = 0;
+    wrk[slot].cur = 0;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.u64 = (uint64_t)slot;
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, sv[0], &ev)) return -1;
     nlive++;
     return 0;
 }
 
+static void free_all(void) {
+    for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
+    free(srcs);
+    srcs = NULL;
+    nsrc = capsrc = 0;
+    free(excl);
+    excl = NULL;
+    nexcl = capexcl = 0;
+    free(rtab);
+    rtab = NULL;
+}
+
+static void print_result(const struct result *r, int slot) {
+    struct probe p;
+    build(r->idx, &p);
+    int ms = (int)(nowms() - wrk[slot].cur_ms);
+    const char *name = r->verdict == V_VULN ? "vuln" :
+                       r->verdict == V_PATCH ? "patched" : "error";
+    say("%s %s %d\n", p.host, name, ms);
+
+    if (cfg.outfd > 0) {
+        char js[2 * URLMAX + 512], esc[2 * URLMAX];
+        size_t o = 0;
+        for (const char *q = p.url; *q && o + 3 < sizeof esc; q++) {
+            if (*q == '"' || *q == '\\') esc[o++] = '\\';
+            if (*q == '/') esc[o++] = '\\';
+            esc[o++] = *q;
+        }
+        esc[o] = 0;
+        int n = snprintf(js, sizeof js,
+            "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%d,"
+            "\"len\":%ld,\"err\":%d}\n", p.host, esc, name, ms, r->decoded, r->code);
+        if (n > 0 && full_write(cfg.outfd, js, (size_t)n) < 0) fatal = 1;
+    }
+    if (cfg.resume) rset_add(hashstr(p.url));
+
+    done++;
+    if (r->verdict == V_VULN) nvuln++;
+    else if (r->verdict == V_PATCH) npatch++;
+    else nerr++;
+    wrk[slot].busy = 0;
+    wrk[slot].cur = 0;
+}
+
+/* --------------------------------- guidance ------------------------------ */
+
+static int mode_clients(void) {
+    char ip[64];
+    local_ip(ip, sizeof ip);
+    say("clients: browser and device targets cannot be discovered by IP scan.\n"
+        "  They do not listen on a port; they have to open a link.\n"
+        "  1. ./brscan serve --bind 0.0.0.0 --port 8088\n"
+        "  2. on the device open http://%s:8088/\n"
+        "  3. tap \"Run probe\", then open http://%s:8088/stats\n"
+        "  advisory: https://support.apple.com/en-us/149715\n"
+        "  PoC: https://github.com/MchinaMd57764/CVE-2026-111497-PoC\n", ip, ip);
+    return 0;
+}
+
+static int mode_services(void) {
+    say("services: a remote decoder cannot be judged from the outside.\n"
+        "  The trigger needs stage1 to be fully consumed before stage2 arrives,\n"
+        "  and the crash happens inside the peer's address space. A POST body\n"
+        "  does not reproduce that framing and gives no verdict.\n"
+        "  For an authorized local test use:\n"
+        "    https://github.com/MchinaMd57764/CVE-2026-111497-PoC\n"
+        "    https://github.com/SKVLENT/iOS27-Research-Exploits\n"
+        "  To check your own brscan instances, use --mode servers.\n");
+    return 0;
+}
+
+static void usage(void) {
+    say("brscan scan - find endpoints serving the CVE-2026-111497 stream\n"
+        "\n"
+        "modes:\n"
+        "  --mode servers    probe brscan endpoints (default)\n"
+        "  --mode clients    device/browser testing: prints a link and steps\n"
+        "  --mode services   third-party decoders: prints PoC links and limits\n"
+        "\n"
+        "targets (servers mode):\n"
+        "  scan <file>             URLs or IPv4 addresses, CIDRs and ranges\n"
+        "  --country CC[,CC]       ipdeny zones, e.g. RU,DE,US\n"
+        "  --world                 every ipdeny country zone\n"
+        "  --exclude <file>        CIDRs to skip, one per line\n"
+        "  --zone-dir <dir>        zone cache (default $HOME/.cache/brscan/zones)\n"
+        "  --refresh-zones         re-download cached zones\n"
+        "  --include-private       do not drop RFC1918 and other bogons\n"
+        "\n"
+        "run:\n"
+        "  -o, --out <file>        append JSONL verdicts, enables resume\n"
+        "  --resume                skip URLs already in --out\n"
+        "  -c, --conc <n>          workers, 1..%d (default %d)\n"
+        "  --rate <n>              target starts per second, 0 unlimited\n"
+        "  --timeout <s>           per-target deadline (default %d)\n"
+        "  --port <n>              port for bare IPs and CIDRs (default 80)\n"
+        "  --contact <text>        contact string in User-Agent\n"
+        "  --shard k/n             counter shard k of n, 1-based\n"
+        "  --seed <n>              permutation seed, must match across shards\n"
+        "  --dry-run               count targets and show a sample, no probes\n"
+        "  --authorized            confirm you may scan the given ranges\n"
+        "\n"
+        "zones come from https://www.ipdeny.com/ipblocks/data/countries/\n"
+        "curl and tar must be installed for --country and --world.\n",
+        MAXCONC, DEFCONC, DEFTIMEOUT);
+}
+
+/* ---------------------------------- main --------------------------------- */
+
 int scan_main(int argc, char **argv) {
-    const char *list = NULL;
+    const char *list = NULL, *countries = NULL, *exclude = NULL;
+    const char *shard = NULL;
+    int world = 0;
+
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "--out") || !strcmp(a, "-o") ||
-            !strcmp(a, "--conc") || !strcmp(a, "-c") ||
-            !strcmp(a, "--rate") || !strcmp(a, "--timeout")) {
-            if (i + 1 >= argc) {
-                say("%s needs a value\n", a);
-                return 2;
-            }
-            const char *val = argv[++i];
-            if (!strcmp(a, "--out") || !strcmp(a, "-o")) cfg.out = val;
-            else if (!strcmp(a, "--conc") || !strcmp(a, "-c")) cfg.conc = atoi(val);
-            else if (!strcmp(a, "--rate")) cfg.rate = atoi(val);
-            else cfg.timeout = atoi(val);
-        } else if (!strcmp(a, "--resume")) {
-            cfg.resume = 1;
-        } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            say("scan <list> [-o f] [--resume] [--rate n] [-c n] [--timeout s]\n");
-            return 0;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
+        if (!strcmp(a, "--world")) { world = 1; continue; }
+        if (!strcmp(a, "--resume")) { cfg.resume = 1; continue; }
+        if (!strcmp(a, "--refresh-zones")) { cfg.refresh = 1; continue; }
+        if (!strcmp(a, "--include-private")) { cfg.private_ok = 1; continue; }
+        if (!strcmp(a, "--authorized")) { cfg.authorized = 1; continue; }
+        if (!strcmp(a, "--dry-run")) { cfg.dry_run = 1; continue; }
+
+        if (!strcmp(a, "--mode")) {
+            if (++i >= argc) { say("--mode needs a value\n"); return 2; }
+            if (!strcmp(argv[i], "servers")) cfg.mode = MODE_SERVERS;
+            else if (!strcmp(argv[i], "clients")) cfg.mode = MODE_CLIENTS;
+            else if (!strcmp(argv[i], "services")) cfg.mode = MODE_SERVICES;
+            else { say("mode: servers, clients or services\n"); return 2; }
+            continue;
+        }
+
+        const char *v = NULL;
+        if (!strcmp(a, "--out") || !strcmp(a, "-o") || !strcmp(a, "--conc") ||
+            !strcmp(a, "-c") || !strcmp(a, "--rate") || !strcmp(a, "--timeout") ||
+            !strcmp(a, "--country") || !strcmp(a, "--zone-dir") ||
+            !strcmp(a, "--contact") || !strcmp(a, "--exclude") ||
+            !strcmp(a, "--shard") || !strcmp(a, "--seed") ||
+            !strcmp(a, "--port")) {
+            if (++i >= argc) { say("%s needs a value\n", a); return 2; }
+            v = argv[i];
         } else if (a[0] == '-') {
-            say("unknown option %s\n", a);
+            say("unknown option %s, try --help\n", a);
             return 2;
         } else if (!list) {
             list = a;
+            continue;
         } else {
-            say("one list at a time\n");
+            say("one target list at a time\n");
             return 2;
         }
-    }
-    if (!list) {
-        say("scan <list> [-o f] [--resume] [--rate n] [-c n]\n");
-        return 2;
-    }
-    if (cfg.conc < 1) cfg.conc = 1;
-    if (cfg.conc > MAXCONC) cfg.conc = MAXCONC;
-    if (cfg.timeout < 1) cfg.timeout = DEFTIMEOUT;
-    if (cfg.rate < 0) cfg.rate = 0;
 
-    if (load_list(list)) {
-        for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
-        free(srcs);
+        if (!strcmp(a, "--out") || !strcmp(a, "-o")) cfg.out = v;
+        else if (!strcmp(a, "--zone-dir")) cfg.zone_dir = v;
+        else if (!strcmp(a, "--contact")) cfg.contact = v;
+        else if (!strcmp(a, "--country")) countries = v;
+        else if (!strcmp(a, "--exclude")) exclude = v;
+        else if (!strcmp(a, "--shard")) shard = v;
+        else if (!strcmp(a, "--port")) {
+            int n = numval(v, 1, 65535, 80);
+            if (n < 0) return 2;
+            cfg.port = n;
+        } else if (!strcmp(a, "--seed")) {
+            int n = numval(v, 0, 2147483647, 0);
+            if (n < 0) return 2;
+            cfg.seed = (uint64_t)(unsigned)n;
+        } else {
+            int lo = 1, hi = 65535, dflt = 0;
+            if (!strcmp(a, "--conc") || !strcmp(a, "-c")) { hi = MAXCONC; dflt = DEFCONC; }
+            else if (!strcmp(a, "--timeout")) { hi = 3600; dflt = DEFTIMEOUT; }
+            else { lo = 0; hi = 1000000; }
+            int n = numval(v, lo, hi, dflt);
+            if (n < 0) return 2;
+            if (!strcmp(a, "--conc") || !strcmp(a, "-c")) cfg.conc = n;
+            else if (!strcmp(a, "--rate")) cfg.rate = n;
+            else cfg.timeout = n;
+        }
+    }
+
+    if (cfg.mode == MODE_CLIENTS) return mode_clients();
+    if (cfg.mode == MODE_SERVICES) return mode_services();
+
+    if (!list && !countries && !world) { usage(); return 2; }
+    if (list && (countries || world)) {
+        say("use either a list or --country/--world\n");
         return 2;
     }
-    if (!total) {
-        say("no targets in %s\n", list);
-        for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
-        free(srcs);
+    if ((countries || world) && !cfg.authorized) {
+        say("mass scans need --authorized: confirm you may probe these ranges.\n");
+        return 2;
+    }
+    if (cfg.resume && !cfg.out) {
+        say("resume needs --out\n");
         return 2;
     }
 
-    // SIGINT is blocked for the whole run: the children inherit the block and
-    // never die mid-probe, the parent picks the signal up with sigtimedwait
-    sigset_t set, old;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    sigprocmask(SIG_BLOCK, &set, &old);
-    signal(SIGPIPE, SIG_IGN);
-
-    if (cfg.resume && !cfg.out) say("resume needs --out\n");
-    if (cfg.resume && cfg.out && rset_load(cfg.out)) {
-        for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
-        free(srcs);
-        return 2;
+    if (exclude && load_exclusions(exclude)) { free_all(); return 2; }
+    if ((countries || world) && !cfg.private_ok) add_bogons();
+    if (nexcl > 1) qsort(excl, nexcl, sizeof *excl, cidr_cmp);
+    if (countries || world) {
+        if (load_countries(countries, world)) { free_all(); return 2; }
     }
+    if (list && load_list(list)) {
+        say("some lines in %s were skipped\n", list);
+    }
+    normalize_sources();
+    if (!total) { say("no targets\n"); free_all(); return 2; }
+
+    cfg.cfrom = 0;
+    cfg.cto = total;
+    if (shard) {
+        int k = 0, n = 0;
+        if (sscanf(shard, "%d/%d", &k, &n) != 2 || k < 1 || n < 1 || k > n) {
+            say("bad shard \"%.40s\", expected k/n\n", shard);
+            free_all();
+            return 2;
+        }
+        cfg.cfrom = (uint64_t)(k - 1) * total / (uint64_t)n;
+        cfg.cto = (uint64_t)k * total / (uint64_t)n;
+    }
+    nextidx = cfg.cfrom;
+    map_mask = 1;
+    map_bits = 0;
+    while (map_mask < total) { map_mask <<= 1; map_bits++; }
+    map_mask--;
+
+    if (cfg.dry_run) {
+        say("dry-run: %llu targets, %llu in this shard, sample:\n",
+            (unsigned long long)total, (unsigned long long)(cfg.cto - cfg.cfrom));
+        for (uint64_t c = cfg.cfrom; c < cfg.cto && c < cfg.cfrom + 5; c++) {
+            struct probe p;
+            build(mapidx(c), &p);
+            say("  %s\n", p.url);
+        }
+        free_all();
+        return 0;
+    }
+
+    if (cfg.resume && cfg.out && rset_load(cfg.out)) { free_all(); return 2; }
     if (cfg.out) {
         cfg.outfd = open(cfg.out, O_WRONLY | O_APPEND | O_CREAT, 0644);
-        if (cfg.outfd < 0) {
-            perror(cfg.out);
-            for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
-            free(srcs);
-            if (rtab) {
-                for (size_t i = 0; i <= rmask; i++) free(rtab[i]);
-                free(rtab);
-            }
-            return 2;
-        }
+        if (cfg.outfd < 0) { perror(cfg.out); free_all(); return 2; }
     }
 
     struct rlimit rl;
     if (!getrlimit(RLIMIT_NOFILE, &rl)) {
-        rl.rlim_cur = rl.rlim_max;
+        if (rl.rlim_cur < (rlim_t)(cfg.conc * 3 + 64) && rl.rlim_max > rl.rlim_cur)
+            rl.rlim_cur = rl.rlim_max;
         setrlimit(RLIMIT_NOFILE, &rl);
     }
 
-    say("scan %llu targets, conc %d, timeout %d s, rate %s%s\n",
-        (unsigned long long)total, cfg.conc, cfg.timeout,
-        cfg.rate ? "limited" : "unlimited", cfg.resume ? ", resume" : "");
+    sigset_t mask, old;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &old);
+    signal(SIGPIPE, SIG_IGN);
+
+    int sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (sfd < 0 || epfd < 0) { perror("signalfd/epoll"); free_all(); return 2; }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.u64 = EPOLL_SIG;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, sfd, &ev);
+
+    wrk = calloc((size_t)cfg.conc, sizeof *wrk);
+    if (!wrk) { free_all(); return 2; }
+    for (int i = 0; i < cfg.conc; i++) {
+        wrk[i].pid = 0;
+        wrk[i].sock = -1;
+        if (spawn_worker(i, epfd)) {
+            say("cannot start worker %d of %d, lowering concurrency\n", i + 1, cfg.conc);
+            cfg.conc = i ? i : 1;
+            fatal = 1;
+            break;
+        }
+    }
+    fatal = 0;
+
+    int64_t t_start = nowms(), t_report = t_start, t_refill = t_start;
+    size_t outstanding = 0;
+    double budget = 0;
+
+    say("scan %llu targets (%llu in this shard), %d workers, timeout %d s, "
+        "rate %s%s, seed %llu\n",
+        (unsigned long long)total, (unsigned long long)(cfg.cto - cfg.cfrom),
+        cfg.conc, cfg.timeout, cfg.rate ? "limited" : "unlimited",
+        cfg.resume ? ", resume" : "", (unsigned long long)cfg.seed);
     if (nloaded) say("resume: %llu lines already in %s\n",
                      (unsigned long long)nloaded, cfg.out);
 
-    int64_t t_start = nowms(), t_report = t_start, t_refill = t_start;
-    int64_t win_start = t_start, win_n = 0;
-    double budget = 0;
-
-    while ((!stopping && nextidx < total) || nlive) {
-        int status;
-        pid_t pid;
-        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-            nlive--;
-            done++;
-            if (WIFEXITED(status)) {
-                if (WEXITSTATUS(status) == R_VULN) nvuln++;
-                else if (WEXITSTATUS(status) == R_PATCH) npatch++;
-                else nerr++;
-            } else {
-                nerr++;
-            }
+    while (nextidx < cfg.cto || outstanding) {
+        long nap = 100;
+        int64_t t = nowms();
+        if (cfg.rate) {
+            budget += (double)(t - t_refill) * (double)cfg.rate / 1000.0;
+            t_refill = t;
+            if (budget > TOKENCAP) budget = TOKENCAP;
+            long step = 1000 / cfg.rate;
+            if (step < 1) step = 1;
+            if (nap > step) nap = step;
         }
 
-        if (fatal) stopping = 1;
-        long nap = TICK;
-        while (!stopping && nlive < cfg.conc && nextidx < total) {
-            int64_t t = nowms();
+        while (!stopping && !fatal && outstanding < (size_t)cfg.conc &&
+               nextidx < cfg.cto) {
             if (cfg.rate) {
-                budget += (double)(t - t_refill) * (double)cfg.rate / 1000.0;
-                if (budget > (double)cfg.conc) budget = (double)cfg.conc;
-                t_refill = t;
+                int64_t u = nowms();
+                budget += (double)(u - t_refill) * (double)cfg.rate / 1000.0;
+                t_refill = u;
+                if (budget > TOKENCAP) budget = TOKENCAP;
                 if (budget < 1.0) {
                     double need = (1.0 - budget) * 1000.0 / (double)cfg.rate;
                     nap = need >= 1 ? (long)need : 1;
                     break;
                 }
             }
+            int w = -1;
+            for (int i = 0; i < cfg.conc; i++)
+                if (wrk[i].pid > 0 && !wrk[i].busy) { w = i; break; }
+            if (w < 0) break;
+
+            uint64_t idx = mapidx(nextidx++);
             struct probe p;
-            build(nextidx, &p);
-            nextidx++;
-            if (cfg.resume && rset_has(p.url)) {
+            build(idx, &p);
+            if (cfg.resume && rset_has(hashstr(p.url))) {
                 done++;
                 nskip++;
                 continue;
             }
-            if (cfg.rate) budget -= 1.0;
-            win_n++;
-            if (spawn(&p)) {
+            struct task tsk;
+            memset(&tsk, 0, sizeof tsk);
+            tsk.idx = idx;
+            tsk.p = p;
+            if (send(wrk[w].sock, &tsk, sizeof tsk, MSG_NOSIGNAL | MSG_DONTWAIT)
+                != (ssize_t)sizeof tsk) {
                 nextidx--;
                 fatal = 1;
                 break;
             }
+            wrk[w].busy = 1;
+            wrk[w].cur = idx;
+            wrk[w].cur_ms = nowms();
+            outstanding++;
+            if (cfg.rate) budget -= 1.0;
         }
 
-        int64_t t = nowms();
         if (t - t_report >= REPORTMS) {
             t_report = t;
-            double pps = (double)win_n * 1000.0 / (double)(t - win_start);
-            double left = (double)(total - nextidx);
-            say("[live %d] %llu/%llu, %llu vuln, %llu patched, %llu err, %.0f/s, eta %.0fs\n",
-                (int)nlive, (unsigned long long)done, (unsigned long long)total,
+            say("[live %zu] %llu/%llu, %llu vuln, %llu patched, %llu err, eta %s\n",
+                outstanding, (unsigned long long)done, (unsigned long long)total,
                 (unsigned long long)nvuln, (unsigned long long)npatch,
-                (unsigned long long)nerr, pps, pps > 0 ? left / pps : 0.0);
-            win_start = t;
-            win_n = 0;
+                (unsigned long long)nerr,
+                cfg.rate ? "rate-limited" : "unlimited");
         }
 
-        struct timespec ts = { .tv_sec = nap / 1000, .tv_nsec = nap % 1000 * 1000000L };
-        if (sigtimedwait(&set, NULL, &ts) == SIGINT) stopping = 1;
+        struct epoll_event events[64];
+        int nf = epoll_wait(epfd, events, 64, nap > 100 ? 100 : (int)nap);
+        if (nf < 0) {
+            if (errno == EINTR) continue;
+            fatal = 1;
+            break;
+        }
+        for (int i = 0; i < nf; i++) {
+            if (events[i].data.u64 == EPOLL_SIG) {
+                struct signalfd_siginfo si[16];
+                ssize_t n = read(sfd, si, sizeof si);
+                for (ssize_t k = 0; k + (ssize_t)sizeof(struct signalfd_siginfo) <= n;
+                     k += (ssize_t)sizeof(struct signalfd_siginfo)) {
+                    if (si[k / sizeof(struct signalfd_siginfo)].ssi_signo == SIGINT ||
+                        si[k / sizeof(struct signalfd_siginfo)].ssi_signo == SIGTERM)
+                        stopping = 1;
+                }
+                continue;
+            }
+            size_t slot = (size_t)events[i].data.u64;
+            if (slot >= (size_t)cfg.conc || wrk[slot].pid <= 0) continue;
+            struct result r;
+            ssize_t n = recv(wrk[slot].sock, &r, sizeof r, MSG_DONTWAIT);
+            if (n == (ssize_t)sizeof r) {
+                if (outstanding) outstanding--;
+                print_result(&r, (int)slot);
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                int pid = wrk[slot].pid;
+                if (wrk[slot].busy && outstanding) {
+                    outstanding--;
+                    done++;
+                    nerr++;
+                }
+                epoll_ctl(epfd, EPOLL_CTL_DEL, wrk[slot].sock, NULL);
+                close(wrk[slot].sock);
+                wrk[slot].sock = -1;
+                wrk[slot].pid = 0;
+                wrk[slot].busy = 0;
+                nlive--;
+                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) ;
+                if (!stopping && nextidx < cfg.cto && !fatal)
+                    spawn_worker((int)slot, epfd);
+            }
+        }
+
+        if (fatal) break;
+    }
+
+    for (int i = 0; i < cfg.conc; i++) {
+        if (wrk[i].pid > 0) {
+            kill(wrk[i].pid, SIGKILL);
+            while (waitpid(wrk[i].pid, NULL, 0) < 0 && errno == EINTR) ;
+        }
+        if (wrk[i].sock >= 0) close(wrk[i].sock);
     }
 
     int64_t ms = nowms() - t_start;
-    double pps = ms > 0 ? (double)done * 1000.0 / (double)ms : 0;
     if (nskip) say("resume: %llu targets skipped\n", (unsigned long long)nskip);
-    say("%llu targets, %llu vuln, %llu patched, %llu err, %lld ms, %.1f/s%s\n",
+    say("%llu targets, %llu vuln, %llu patched, %llu err, %lld ms%s\n",
         (unsigned long long)done, (unsigned long long)nvuln,
-        (unsigned long long)npatch, (unsigned long long)nerr,
-        (long long)ms, pps, stopping ? " (interrupted)" : "");
-    sigprocmask(SIG_SETMASK, &old, NULL);
+        (unsigned long long)npatch, (unsigned long long)nerr, (long long)ms,
+        stopping ? " (interrupted)" : "");
+    free(wrk);
+    close(sfd);
+    close(epfd);
     if (cfg.outfd > 0) close(cfg.outfd);
-    for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
-    free(srcs);
-    if (rtab) {
-        for (size_t i = 0; i <= rmask; i++) free(rtab[i]);
-        free(rtab);
-    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    free_all();
     if (fatal) return 1;
     return stopping ? 130 : 0;
 }

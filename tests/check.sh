@@ -14,7 +14,15 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-BROTLI_SRC=${BROTLI_SRC:-/home/user/build/brotli}
+BROTLI_SRC=${BROTLI_SRC:-}
+if [ -z "$BROTLI_SRC" ]; then
+    for d in "$REPO/../brotli" /usr/src/brotli /opt/brotli; do
+        if [ -f "$d/c/dec/decode.c" ]; then
+            BROTLI_SRC=$d
+            break
+        fi
+    done
+fi
 CC=${CC:-cc}
 CFLAGS=${CFLAGS:--O2 -Wall}
 TMP=${TMP:-/tmp/brscan-check.$$}
@@ -23,6 +31,7 @@ PORT_MATRIX=${PORT_MATRIX:-8401}
 PORT_ROUTES=${PORT_ROUTES:-8402}
 PORT_DEDUPE=${PORT_DEDUPE:-8403}
 PORT_FD=${PORT_FD:-8404}
+PORT_SCAN=${PORT_SCAN:-8405}
 
 REF_MD5=8262ad7ecd5263782080afcf2e3b585b
 REF_STAGE1=23068693
@@ -511,6 +520,62 @@ test_fd_leak() {
     SRV_PIDS=$(printf '%s' "$SRV_PIDS" | sed 's/ [0-9]*$//')
 }
 
+# ---------------------------------------------------------------- scan
+
+test_scan() {
+    say "scan modes"
+    port=${PORT_SCAN:-8405}
+    need_port "$port" || return 1
+    start_server "$BIN_SYS" "$port" "$TMP/p.bin" 2 || return 1
+
+    out=$("$BIN_SYS" scan --mode clients 2>&1)
+    case $out in
+        *"cannot be discovered"*"Run probe"*)
+            pass "clients mode prints a link and steps" ;;
+        *) fail "clients mode did not print a link: $out" ;;
+    esac
+    out=$("$BIN_SYS" scan --mode services 2>&1)
+    case $out in
+        *"cannot be judged"*"MchinaMd57764"*)
+            pass "services mode explains the limit and links a PoC" ;;
+        *) fail "services mode did not explain the limit: $out" ;;
+    esac
+
+    zdir=$TMP/zones
+    mkdir -p "$zdir" || return 1
+    printf '127.0.0.0/30:%s\n' "$port" >"$zdir/zz.zone"
+    base="$BIN_SYS scan --country ZZ --zone-dir $zdir --authorized --include-private -c 4"
+
+    out=$($base 2>&1)
+    n=$(printf '%s\n' "$out" | grep -c ' patched ')
+    if [ "$n" -eq 4 ] && printf '%s\n' "$out" | grep -q '4 targets, 0 vuln, 4 patched'; then
+        pass "country zone: four loopback targets, four patched verdicts"
+    else
+        fail "country zone verdicts: $out"
+    fi
+
+    s1=$($base --shard 1/2 --seed 7 2>&1 | grep ' patched ' | awk '{print $1}' | sort)
+    s2=$($base --shard 2/2 --seed 7 2>&1 | grep ' patched ' | awk '{print $1}' | sort)
+    both=$(printf '%s\n%s\n' "$s1" "$s2" | sort)
+    if [ "$(printf '%s\n' "$both" | grep -c .)" -eq 4 ] &&
+       [ "$(printf '%s\n' "$both" | sort -u | grep -c .)" -eq 4 ]; then
+        pass "shards are disjoint and cover the zone"
+    else
+        fail "shard coverage: $both"
+    fi
+
+    out=$($base -o "$TMP/scan.jsonl" 2>&1 >/dev/null)
+    out=$($base -o "$TMP/scan.jsonl" --resume 2>&1)
+    if printf '%s\n' "$out" | grep -q 'resume: 4 targets skipped'; then
+        pass "resume skips every target already in jsonl"
+    else
+        fail "resume did not skip: $out"
+    fi
+
+    stop_server "$(pid_on_port "$port")"
+    SRV_PIDS=$(printf '%s' "$SRV_PIDS" | sed 's/ [0-9]*$//')
+}
+
 # ---------------------------------------------------------------- run
 
 mkdir -p "$TMP" || exit 1
@@ -522,6 +587,7 @@ test_probe_matrix
 test_routes
 test_dedupe
 test_fd_leak
+test_scan
 
 say ""
 if [ "$FAILS" -eq 0 ]; then
