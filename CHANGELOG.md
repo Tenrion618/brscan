@@ -20,8 +20,13 @@
 - scan: `--port` for bare IPs, `--contact` in User-Agent, absolute deadline,
   128 KB reads, `AI_NUMERICHOST` for literals, SIGTERM drain, strict number
   parsing, IPv6-with-port parsing
+- serve: `hold=` and `tail=` query parameters vary the stage pause, the page
+  forwards its query string, and verdict logs carry the variant, elapsed time
+  and report errors
 - docs: English and Russian scan guides with speed numbers and a ZMap/masscan
   pipeline
+- docs: device testing guide with a USB backup, timing matrix and recovery
+  steps
 
 ## 0.2.0
 

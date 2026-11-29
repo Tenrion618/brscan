@@ -92,6 +92,8 @@ struct client {
     int in_hold;
     int tail_wait;
     int close_after;
+    int hold_ms;
+    int tail_ms;
     int64_t until;
     int64_t last_active;
     struct client *hold_prev;
@@ -609,6 +611,19 @@ static int worth_probing(const char *ua) {
     return pat < 1;
 }
 
+static int query_ms(const char *q, size_t qlen, const char *key, size_t klen,
+                    int dflt) {
+    const char *p = q ? memmem(q, qlen, key, klen) : NULL;
+    if (!p) return dflt;
+    p += klen;
+    if (p >= q + qlen) return dflt;
+    char *end;
+    errno = 0;
+    long v = strtol(p, &end, 10);
+    if (errno || end == p || v < 0 || v > 500) return dflt;
+    return (int)v;
+}
+
 static void route(struct client *c, const char *req, size_t len) {
     const char *eol = memmem(req, len, "\r\n", 2);
     if (!eol) {
@@ -661,6 +676,9 @@ static void route(struct client *c, const char *req, size_t len) {
             logf_("%s RATE-LIMIT\n", c->ip);
             return;
         }
+        c->hold_ms = query_ms(query, query_len, "hold=", 5, HOLDMS);
+        c->tail_ms = query_ms(query, query_len, "tail=", 5, TAILMS);
+        logf_("%s PROBE hold=%d tail=%d\n", c->ip, c->hold_ms, c->tail_ms);
         begin_probe(c);
         return;
     }
@@ -675,7 +693,21 @@ static void route(struct client *c, const char *req, size_t len) {
         if (n < 0 || n > 100000000) n = 0;
         if (n > PATCHELEN) __atomic_fetch_add(&nvuln, 1, __ATOMIC_RELAXED);
         else __atomic_fetch_add(&nother, 1, __ATOMIC_RELAXED);
-        logf_("%s VERDICT len=%ld ua=\"%.40s\"\n", c->ip, n, ua);
+        char vb[41];
+        size_t vo = 0;
+        const char *vp = memmem(query, query_len, "v=", 2);
+        if (vp) {
+            vp += 2;
+            while (vo < sizeof vb - 1 && vp < query + query_len && *vp != '&' &&
+                   *vp >= ' ' && *vp <= '~') vb[vo++] = *vp++;
+        }
+        vb[vo] = 0;
+        const char *tp = memmem(query, query_len, "t=", 2);
+        long ms = tp ? strtol(tp + 2, NULL, 10) : 0;
+        int err = memmem(query, query_len, "err=1", 5) != NULL;
+        if (ms < 0 || ms > 100000) ms = 0;
+        logf_("%s VERDICT len=%ld ua=\"%.40s\" v=\"%s\" t=%ldms err=%d\n",
+              c->ip, n, ua, vb, ms, err);
         queue_reply(c, "204 No Content", "text/plain", "", 0, 0);
         return;
     }
@@ -700,7 +732,8 @@ static void route(struct client *c, const char *req, size_t len) {
             "  function send(q) { fetch(base + '/report?' + q, {cache:'no-store'}).catch(function(){}); }\n"
             "  function run() {\n"
             "    var t0 = Date.now(), total = 0;\n"
-            "    fetch(base + '/oob?force=1', {cache:'no-store'})\n"
+            "    var q = location.search ? location.search.slice(1) + '&' : '';\n"
+            "    fetch(base + '/oob?' + q + 'force=1', {cache:'no-store'})\n"
             "      .then(function(r) {\n"
             "        var rd = r.body.getReader();\n"
             "        function pump() {\n"
@@ -713,8 +746,10 @@ static void route(struct client *c, const char *req, size_t len) {
             "        }\n"
             "        return pump();\n"
             "      })\n"
-            "      .then(function() { send('len=' + total + '&t=' + (Date.now() - t0)); })\n"
-            "      .catch(function(e) { send('len=' + total + '&err=1&t=' + (Date.now() - t0)); });\n"
+            "      .then(function() { send('len=' + total + '&t=' + (Date.now() - t0) +\n"
+            "        '&v=' + encodeURIComponent(location.search.slice(1))); })\n"
+            "      .catch(function(e) { send('len=' + total + '&err=1&t=' +\n"
+            "        (Date.now() - t0) + '&v=' + encodeURIComponent(location.search.slice(1))); });\n"
             "  }\n"
             "  window.brscan = {run: run};\n"
             "  if (s && s.getAttribute('data-auto') === '1') {\n"
@@ -738,11 +773,13 @@ static void route(struct client *c, const char *req, size_t len) {
             "<button id=b>Run probe</button>\n"
             "<script>\n"
             "var E = 6000, o = document.getElementById('o'), b = document.getElementById('b');\n"
+            "var V = location.search ? location.search.slice(1) : '';\n"
             "function say(s) { o.textContent += '\\n' + s; }\n"
+            "if (V) say('variant ' + V);\n"
             "b.onclick = function() {\n"
-            "  b.disabled = true; o.textContent = 'brscan';\n"
+            "  b.disabled = true; o.textContent = 'brscan' + (V ? '\\nvariant ' + V : '');\n"
             "  var t0 = Date.now(), total = 0;\n"
-            "  fetch('/oob?force=1', {cache:'no-store'})\n"
+            "  fetch('/oob?' + (V ? V + '&' : '') + 'force=1', {cache:'no-store'})\n"
             "    .then(function(r) {\n"
             "      var rd = r.body.getReader();\n"
             "      function pump() {\n"
@@ -761,7 +798,8 @@ static void route(struct client *c, const char *req, size_t len) {
             "    var bad = total > 5200;\n"
             "    var verdict = bad ? 'vulnerable' : total >= 5000 ? 'patched' : 'inconclusive';\n"
             "    say('len=' + total + ' ' + (Date.now() - t0) + 'ms -> ' + verdict);\n"
-            "    fetch('/report?len=' + total + (err ? '&err=1' : ''), {cache:'no-store'});\n"
+            "    fetch('/report?len=' + total + (err ? '&err=1' : '') +\n"
+            "      '&v=' + encodeURIComponent(V), {cache:'no-store'});\n"
             "    b.disabled = false;\n"
             "  }\n"
             "};\n"
@@ -978,7 +1016,7 @@ static void *serve_loop(void *arg) {
                 if (r == 0) {
                     set_cork(c->fd, 0);
                     watch(c, 0);
-                    hold_enqueue(c, t + HOLDMS);
+                    hold_enqueue(c, t + c->hold_ms);
                 } else if (r < 0) {
                     drop(c);
                 }
@@ -987,7 +1025,7 @@ static void *serve_loop(void *arg) {
                 if (r == 1) {
                     c->tail_wait = 1;
                     watch(c, 0);
-                    hold_enqueue(c, t + TAILMS);
+                    hold_enqueue(c, t + c->tail_ms);
                 } else if (r == 0) {
                     memcpy(c->out, "0\r\n\r\n", 5);
                     c->out_pos = 0;

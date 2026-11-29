@@ -108,7 +108,13 @@ decoder never gets past 5172 bytes, so anything above that already means the
 switch was accepted. A vulnerable visitor therefore costs about a megabyte
 instead of 23, and the verdict arrives without waiting for the end of the stream.
 The page asks before it starts. `/brscan.js` exposes `window.brscan.run()` and
-does nothing on load unless the script tag has `data-auto="1"`.
+does nothing on load unless the script tag has `data-auto="1"`. Query parameters
+of the embedding page are forwarded to `/oob`, so `hold=` and `tail=` can be
+varied without a rebuild.
+
+For a real device, take a USB backup first and follow
+[docs/DEVICE.md](docs/DEVICE.md) (Russian:
+[docs/DEVICE.ru.md](docs/DEVICE.ru.md)).
 
 ## probe
 

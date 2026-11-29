@@ -1,0 +1,78 @@
+# testing a real device
+
+The browser page is the only path that reaches a decoder we do not control.
+Keep it that way: no profiles, no sideloaded apps, no kernel work. A crashed
+tab is the worst outcome, and closing the tab is enough to get back.
+
+## before you start
+
+Take a full backup through USB and keep it until you are done:
+
+    idevicepair validate
+    idevicebackup2 backup --full ./iphone-backup
+
+If `usbmuxd` listens on a non-standard socket, point libimobiledevice at it
+first. Restore from the same directory when finished:
+
+    idevicebackup2 restore ./iphone-backup
+
+Check the version in Settings → General → About. iOS/iPadOS **27.2** is
+vulnerable; **27.2.1** contains the fix (Apple advisory 149715). Nothing in
+this repository changes the installed OS.
+
+## running a probe
+
+Start the server on an address the device can reach:
+
+    ./brscan serve --bind 0.0.0.0 --port 8088 --workers 2
+
+On the device open `http://<host-ip>:8088/` in Safari and tap **Run probe**.
+The page reads at most 6 KB of decoded output, cancels the stream and reports
+the length back to the server. Watch it live:
+
+    tail -f brscan.log
+    curl -s http://<host-ip>:8088/stats
+
+Expected lines:
+
+    192.168.1.2 PROBE hold=40 tail=20
+    192.168.1.2 VERDICT len=10495 ua="..." v="..." t=830ms err=0
+
+`len` above 5200 means the decoder kept writing past the patched stopping
+point. Around 5098 with a clean end means the block switch was rejected.
+
+## timing matrix
+
+The page forwards query parameters to `/oob`, so no rebuild is needed between
+runs. Open these URLs one by one and tap the button each time:
+
+    http://<host-ip>:8088/?hold=40&tail=20
+    http://<host-ip>:8088/?hold=0&tail=0
+    http://<host-ip>:8088/?hold=40&tail=5
+    http://<host-ip>:8088/?hold=40&tail=50
+
+`hold` delays stage1 → stage2, `tail` delays each 16-byte stage2 chunk, both
+in milliseconds, 0–500. The original framing is 40/20. Dropping `tail` to 5
+usually merges the chunks again and the trigger disappears; raising it to 50
+keeps the gap but slows the page. A variant is written into the log line, so
+results can be compared after the fact.
+
+For a crash trail, run `idevicesyslog` while tapping and look for
+`WebKit.Networking`, `CFNetwork` or a `Brotli` frame. A tab that reloads by
+itself is a crash, not a verdict; count it separately.
+
+## observed on iOS 27.2 (24B119)
+
+All four timings reported `len=1053674`, above the 5200 threshold: the decoder
+accepted the block switch. The number is not fixed — it contains a buffered
+1 MiB stage1 chunk plus the 5098 bytes a patched decoder stops at. Compare
+against the threshold, not against a recorded length.
+
+## after the test
+
+Close the Safari tab. If the device becomes unresponsive, force restart it:
+press volume up, volume down, then hold the side button until the Apple logo.
+The backup is only needed if something was installed or modified, which this
+procedure never does. Update to 27.2.1 to remove the bug.
+
+Русская версия: [DEVICE.ru.md](DEVICE.ru.md).

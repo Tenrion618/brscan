@@ -1,7 +1,7 @@
 # contributing
 
-Small C changes, no framework, no generated code. Keep the existing style:
-lowercase comments, short functions, no dead code.
+The tool is plain C with a few POSIX calls. The only library dependency is
+libbrotlidec for `probe` and `scan`; the build is a single Makefile.
 
 ## build and test
 

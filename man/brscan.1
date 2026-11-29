@@ -1,4 +1,4 @@
-.TH BRSCAN 1 "November 2026" "brscan 0.2.0" "User Commands"
+.TH BRSCAN 1 "November 2026" "brscan 0.3.0" "User Commands"
 .SH NAME
 brscan \- detector for CVE-2026-111497
 .SH SYNOPSIS
@@ -19,8 +19,7 @@ brscan \- detector for CVE-2026-111497
 .br
 .B brscan
 .I scan
-.I targets.txt
-.RI [ options ]
+.RI [ targets.txt | options ]
 .SH DESCRIPTION
 .B brscan
 serves a 23 MB brotli stream and reads the length of the decoded body. A
@@ -28,7 +27,8 @@ vulnerable decoder writes past its ring buffer and returns 8391286 bytes; a
 patched one rejects the block switch with code \-17 and returns 5098.
 .PP
 The probe triggers memory corruption on purpose. Use it only on systems you own
-or have written permission to test.
+or have written permission to test. Mass scans require
+.BR \-\-authorized .
 .SH COMMANDS
 .TP
 .B gen \fIpayload.bin\fR
@@ -42,9 +42,15 @@ the stream into a sealed memfd instead of reading a file.
 .B probe \fR[options] \fIurl\fR
 Fetch the stream and decode it with the local libbrotli.
 .TP
-.B scan \fItargets.txt\fR [options]
-Probe a list of hosts. One target per line: an address, a CIDR block, an
-address range, or an http URL. Each probe runs in a forked child.
+.B scan \fR[targets.txt] [options]
+Find hosts serving the stream. Three modes:
+.B servers
+probes endpoints,
+.B clients
+prints a link and steps for browser/device testing, and
+.B services
+prints PoC links and explains why a remote decoder cannot be judged.
+A target is a URL, an IPv4 address, a CIDR block or an address range.
 .SH SERVE OPTIONS
 .TP
 .B \-\-bind \fIaddr\fR
@@ -72,33 +78,86 @@ Only behind a proxy you control.
 Whole probe deadline in milliseconds, default 30000.
 .SH SCAN OPTIONS
 .TP
-.B \-\-out \fIfile\fR
+.B \-\-mode \fImode\fR
+.B servers
+(default),
+.B clients
+or
+.BR services .
+The last two print a link and instructions and make no connections.
+.TP
+.B \-\-country \fICC[,CC]\fR
+Use ipdeny country zones as targets, for example RU,DE,US.
+.TP
+.B \-\-world
+Use every ipdeny country zone.
+.TP
+.B \-\-exclude \fIfile\fR
+Skip CIDRs listed one per line.
+.TP
+.B \-\-zone\-dir \fIdir\fR
+Zone cache, default
+.IR $HOME/.cache/brscan/zones .
+.TP
+.B \-\-refresh\-zones
+Re-download cached zones.
+.TP
+.B \-\-include\-private
+Do not drop RFC1918, bogons, multicast and TEST-NET ranges.
+.TP
+.B \-o, \-\-out \fIfile\fR
 Append one JSON line per target.
 .TP
 .B \-\-resume
-Skip targets already present in the output file.
+Skip targets already present in
+.BR \-\-out .
 .TP
-.B \-\-conc \fIn\fR
-Number of forked probes, default 200.
+.B \-c, \-\-conc \fIn\fR
+Long-lived workers, 1..4096, default 256.
 .TP
 .B \-\-rate \fIn\fR
-Global connect starts per second, 0 means unlimited.
+Global target starts per second, 0 means unlimited.
 .TP
 .B \-\-timeout \fIs\fR
 Per-target deadline in seconds, default 10.
+.TP
+.B \-\-port \fIn\fR
+Port for bare IPs and CIDRs, default 80.
+.TP
+.B \-\-contact \fItext\fR
+Contact string added to the User-Agent header.
+.TP
+.B \-\-shard \fIk/n\fR
+Run shard k of n, 1-based. Shards are disjoint for the same seed.
+.TP
+.B \-\-seed \fIn\fR
+Permutation seed. Use the same seed on every shard.
+.TP
+.B \-\-dry\-run
+Count targets and print a sample without probing.
+.TP
+.B \-\-authorized
+Confirm permission to scan the selected ranges.
 .SH ROUTES
 .TP
 .B /oob
 The probe. Chunked, 23 MB. Any
 .B force=
 skips dedupe and the UA filter.
+.B hold=
+delays the pause between stages and
+.B tail=
+delays each 16-byte tail chunk, both in milliseconds, 0..500.
+Defaults are 40 and 20.
 .TP
-.B /report?len=N
-Client verdict, written to stderr.
+.B /report?len=N&v=...
+Client verdict, written to stderr. The variant string is logged too.
 .TP
 .B /brscan.js
 Embeddable snippet. It does nothing on load unless the script tag has
 .BR data\-auto="1" .
+Query parameters of the embedding page are forwarded to
+.BR /oob .
 .TP
 .B /stats
 JSON counters.
@@ -124,10 +183,15 @@ Inconclusive: timeout, output limit, or a crash before the trigger.
 brscan gen payload.bin
 brscan serve payload.bin 8088 4
 brscan probe http://127.0.0.1:8088/oob?force=1
+brscan scan open.txt --port 8088 -c 256 --rate 1000 --authorized
+brscan scan --country RU,DE --authorized --dry-run
+brscan scan --mode clients
 .fi
 .SH SEE ALSO
 .BR curl (1),
-.BR nginx (8)
+.BR nginx (8),
+.BR zmap (1),
+.BR masscan (1)
 .PP
 https://github.com/Tenrion618/brscan
 .SH LICENSE

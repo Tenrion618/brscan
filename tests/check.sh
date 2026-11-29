@@ -541,6 +541,20 @@ test_scan() {
         *) fail "services mode did not explain the limit: $out" ;;
     esac
 
+    curl -s -m 10 -o /dev/null "http://127.0.0.1:$port/oob?force=1&hold=7&tail=13"
+    if grep -q 'PROBE hold=7 tail=13' "$TMP/srv-$port.log"; then
+        pass "probe: hold and tail query parameters reach the server"
+    else
+        fail "probe: hold and tail were not logged: $(tail -5 "$TMP/srv-$port.log")"
+    fi
+    curl -s -m 10 -o /dev/null \
+        "http://127.0.0.1:$port/report?len=8391286&v=hold%3D7%26tail%3D13"
+    if grep -q 'VERDICT len=8391286 .* v="hold%3D7%26tail%3D13"' "$TMP/srv-$port.log"; then
+        pass "report: variant is logged with the verdict"
+    else
+        fail "report: variant was not logged: $(tail -5 "$TMP/srv-$port.log")"
+    fi
+
     zdir=$TMP/zones
     mkdir -p "$zdir" || return 1
     printf '127.0.0.0/30:%s\n' "$port" >"$zdir/zz.zone"
