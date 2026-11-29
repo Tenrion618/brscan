@@ -80,6 +80,20 @@ With `?full=1` the same device returned `len=8391286` twice, `err=0`, in about
 1.1–1.3 s. That matches the published out-of-bounds read body length; the tab
 stayed alive. Only the length was reported, no memory contents.
 
+## negative control
+
+Repeat the probe on a device already updated to 27.2.1 (or 26.7.3 / 15.8.3 on
+the corresponding track). The page should say `patched`, and the server log
+should show `len` near 5098, never above 5200. A local patched decoder gives
+the same answer without a second device:
+
+    BROTLI_SRC=/path/to/brotli sh tests/check.sh
+    decoded 5098, brotli code -17 (_ERROR_FORMAT_BLOCK_SWITCH)
+    => patched, block switch rejected
+
+The iOS 27.2 run above is the positive control; this one rules out a page that
+calls every visitor vulnerable. Neither needs a restore.
+
 ## after the test
 
 Close the Safari tab. If the device becomes unresponsive, force restart it:

@@ -612,8 +612,106 @@ test_scan() {
         fail "resume did not skip: $out"
     fi
 
+    printf 'http://127.0.0.1:%s/oob?force=1\n::1\n' "$port" >"$TMP/urls.txt"
+    out=$("$BIN_SYS" scan "$TMP/urls.txt" --port "$port" -c 2 2>&1)
+    if [ "$(printf '%s\n' "$out" | grep -c ' patched ')" -eq 2 ]; then
+        pass "scan: URL and IPv6 targets survive source normalization"
+    else
+        fail "scan: URL/IPv6 targets failed: $out"
+    fi
+
+    out=$("$BIN_SYS" probe --full "http://127.0.0.1:$port/oob?force=1" 2>&1)
+    case $out in
+        *patched*) pass "probe: --full still reports a patched decoder" ;;
+        *) fail "probe --full: $out" ;;
+    esac
+    printf 'http://127.0.0.1:%s/oob?force=1\n' "$port" >"$TMP/one-url.txt"
+    "$BIN_SYS" scan "$TMP/one-url.txt" --full -o "$TMP/full.jsonl" \
+        >/dev/null 2>&1
+    if grep -q '"full":1' "$TMP/full.jsonl"; then
+        pass "scan: --full is recorded in jsonl"
+    else
+        fail "scan: --full missing from jsonl: $(cat "$TMP/full.jsonl")"
+    fi
+
     stop_server "$(pid_on_port "$port")"
     SRV_PIDS=$(printf '%s' "$SRV_PIDS" | sed 's/ [0-9]*$//')
+}
+
+# ------------------------------------------------------------- server log
+
+test_jsonlog() {
+    say "serve json log"
+    port=${PORT_JSON:-8406}
+    need_port "$port" || return 1
+    setsid --fork "$BIN_SYS" serve "$TMP/p.bin" "$port" 1 \
+        --json-log "$TMP/serve.jsonl" >"$TMP/srv-$port.log" 2>&1 </dev/null
+    jpid=$(pid_on_port "$port")
+    if [ -z "$jpid" ]; then
+        fail "server with json log did not start: $(cat "$TMP/srv-$port.log")"
+        return 1
+    fi
+    SRV_PIDS="$SRV_PIDS $jpid"
+    i=0
+    while [ $i -lt 50 ] && ! port_busy "$port"; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    curl -s -m 10 -o /dev/null "http://127.0.0.1:$port/oob?force=1&hold=7&tail=13"
+    curl -s -m 10 -o /dev/null \
+        "http://127.0.0.1:$port/report?len=8391286&t=12&err=0&v=full%3D1"
+
+    if grep -q '"event":"probe".*"variant":"leak","hold":7,"tail":13' "$TMP/serve.jsonl" &&
+       grep -q '"event":"verdict".*"variant":"leak","len":8391286' "$TMP/serve.jsonl"; then
+        pass "serve: probe and verdict written as JSON lines with variant"
+    else
+        fail "serve: json log incomplete: $(cat "$TMP/serve.jsonl" 2>/dev/null)"
+    fi
+
+    out=$("$BIN_SYS" report "$TMP/serve.jsonl")
+    case $out in
+        *"probes 1, verdicts 1"*"vulnerable 1, other 0, errors 0"*"leak"*"1 vuln, 0 other"*)
+            pass "report: summarizes probes, verdicts and variants" ;;
+        *) fail "report: unexpected summary: $out" ;;
+    esac
+
+    stop_server "$jpid"
+    SRV_PIDS=$(printf '%s' "$SRV_PIDS" | sed 's/ [0-9]*$//')
+}
+
+# ------------------------------------------------------------- providers
+
+test_candidates() {
+    say "candidate adapters"
+    cat >"$TMP/censys.json" <<'EOF'
+{"result":{"hosts":[{"ip":"192.0.2.1","services":[{"port":80},{"port":443}]},
+{"ip":"192.0.2.1","services":[{"port":80}]},{"ip":"2001:db8::1"}]}}
+EOF
+    cat >"$TMP/shodan.json" <<'EOF'
+{"matches":[{"ip_str":"192.0.2.2","port":8080},
+{"ip_str":"2001:db8::2","port":80},{"ip_str":"not-an-ip","port":80}]}
+EOF
+    python3 "$REPO/tools/candidates.py" censys "$TMP/censys.json" >"$TMP/censys.txt" 2>/dev/null
+    python3 "$REPO/tools/candidates.py" shodan "$TMP/shodan.json" >"$TMP/shodan.txt" 2>/dev/null
+    if [ "$(grep -c . "$TMP/censys.txt")" -eq 3 ] &&
+       grep -q '^192.0.2.1:80$' "$TMP/censys.txt" &&
+       grep -q '^192.0.2.1:443$' "$TMP/censys.txt" &&
+       grep -q '^\[2001:db8::1\]:80$' "$TMP/censys.txt" &&
+       [ "$(grep -c . "$TMP/shodan.txt")" -eq 2 ] &&
+       grep -q '^192.0.2.2:8080$' "$TMP/shodan.txt" &&
+       grep -q '^\[2001:db8::2\]:80$' "$TMP/shodan.txt"; then
+        pass "candidates: Censys and Shodan exports, dedupe and IPv6"
+    else
+        fail "candidates: bad target list: $(cat "$TMP/censys.txt" "$TMP/shodan.txt")"
+    fi
+
+    out=$("$BIN_SYS" scan "$TMP/censys.txt" --dry-run 2>&1)
+    case $out in
+        *"dry-run: 3 targets"*"http://192.0.2.1:80/oob?force=1"*)
+            pass "candidates: target list is accepted by scan" ;;
+        *) fail "candidates: scan rejected the list: $out" ;;
+    esac
 }
 
 # ---------------------------------------------------------------- run
@@ -628,6 +726,8 @@ test_routes
 test_dedupe
 test_fd_leak
 test_scan
+test_jsonlog
+test_candidates
 
 say ""
 if [ "$FAILS" -eq 0 ]; then

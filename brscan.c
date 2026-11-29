@@ -69,7 +69,7 @@
 #define DEFAULT_PAYLOAD_LEN 23068820
 #define PROBE_TIMEOUT_MS 30000
 #define MAX_OUTPUT       (16u * 1024 * 1024)
-#define BRSCAN_VERSION   "0.2.0"
+#define BRSCAN_VERSION   "0.3.0"
 
 enum {
     ST_FREE = 0,
@@ -158,6 +158,53 @@ static void logf_(const char *fmt, ...) {
     if ((size_t)n >= sizeof buf) n = (int)(sizeof buf - 1);
     ssize_t unused = write(2, buf, (size_t)n);
     (void)unused;
+}
+
+static int jsonlog_fd = -1;
+static pthread_mutex_t jsonlog_lock = PTHREAD_MUTEX_INITIALIZER;
+static const char *variant_name = "leak";
+
+static int64_t epochms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void json_esc(const char *s, char *out, size_t cap) {
+    size_t o = 0;
+    for (; *s && o + 7 < cap; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)ch;
+        } else if (ch < 0x20) {
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", ch);
+        } else {
+            out[o++] = (char)ch;
+        }
+    }
+    out[o] = 0;
+}
+
+static void jsonlog(const char *fmt, ...) {
+    if (jsonlog_fd < 0) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof buf) n = (int)sizeof buf - 1;
+    pthread_mutex_lock(&jsonlog_lock);
+    const char *p = buf;
+    size_t left = (size_t)n;
+    while (left) {
+        ssize_t w = write(jsonlog_fd, p, left);
+        if (w > 0) { p += w; left -= (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        break;
+    }
+    pthread_mutex_unlock(&jsonlog_lock);
 }
 
 static uint64_t hashstr(const char *s) {
@@ -679,6 +726,9 @@ static void route(struct client *c, const char *req, size_t len) {
         c->hold_ms = query_ms(query, query_len, "hold=", 5, HOLDMS);
         c->tail_ms = query_ms(query, query_len, "tail=", 5, TAILMS);
         logf_("%s PROBE hold=%d tail=%d\n", c->ip, c->hold_ms, c->tail_ms);
+        jsonlog("{\"ts\":%lld,\"event\":\"probe\",\"ip\":\"%s\","
+                "\"variant\":\"%s\",\"hold\":%d,\"tail\":%d}\n",
+                (long long)epochms(), c->ip, variant_name, c->hold_ms, c->tail_ms);
         begin_probe(c);
         return;
     }
@@ -708,6 +758,14 @@ static void route(struct client *c, const char *req, size_t len) {
         if (ms < 0 || ms > 100000) ms = 0;
         logf_("%s VERDICT len=%ld ua=\"%.40s\" v=\"%s\" t=%ldms err=%d\n",
               c->ip, n, ua, vb, ms, err);
+        char eua[128], ev[128];
+        json_esc(ua, eua, sizeof eua);
+        json_esc(vb, ev, sizeof ev);
+        jsonlog("{\"ts\":%lld,\"event\":\"verdict\",\"ip\":\"%s\","
+                "\"variant\":\"%s\",\"len\":%ld,\"ua\":\"%s\",\"q\":\"%s\","
+                "\"t\":%ld,\"err\":%d,\"vuln\":%d}\n",
+                (long long)epochms(), c->ip, variant_name, n, eua, ev,
+                ms, err, n > PATCHELEN ? 1 : 0);
         queue_reply(c, "204 No Content", "text/plain", "", 0, 0);
         return;
     }
@@ -1185,6 +1243,7 @@ static int set_variant(const char *name) {
     if (!strcmp(name, "crash")) d0 = 0x00;
     else if (!strcmp(name, "leak")) d0 = 0xff;
     else return -1;
+    variant_name = strcmp(name, "crash") ? "leak" : "crash";
     STAGE2[11] = d0;
     STAGE2[12] = 0x28;
     STAGE2[13] = 0;
@@ -1834,21 +1893,103 @@ static void raise_nofile_limit(rlim_t want) {
     }
 }
 
+static long json_long(const char *line, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(line, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    char *end;
+    errno = 0;
+    long v = strtol(p, &end, 10);
+    return errno || end == p ? -1 : v;
+}
+
+static void json_str(const char *line, const char *key, char *out, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    out[0] = 0;
+    const char *p = strstr(line, pat);
+    if (!p) return;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '"' && o + 1 < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[o++] = *p++;
+    }
+    out[o] = 0;
+}
+
+struct repvar {
+    char v[128];
+    unsigned long vuln, other;
+};
+
+static int report_main(int argc, char **argv) {
+    unsigned long probes = 0, verdicts = 0, vuln = 0, other = 0, errs = 0;
+    struct repvar vars[64];
+    size_t nvars = 0;
+
+    for (int a = 0; a < argc; a++) {
+        FILE *f = strcmp(argv[a], "-") ? fopen(argv[a], "r") : stdin;
+        if (!f) {
+            perror(argv[a]);
+            return 1;
+        }
+        char *line = NULL;
+        size_t cap = 0;
+        while (getline(&line, &cap, f) > 0) {
+            if (strstr(line, "\"event\":\"probe\"")) probes++;
+            if (!strstr(line, "\"event\":\"verdict\"")) continue;
+            verdicts++;
+            int bad = json_long(line, "vuln") == 1;
+            if (bad) vuln++; else other++;
+            if (json_long(line, "err") == 1) errs++;
+            char v[128];
+            json_str(line, "variant", v, sizeof v);
+            if (!*v) snprintf(v, sizeof v, "-");
+            size_t k = 0;
+            while (k < nvars && strcmp(vars[k].v, v)) k++;
+            if (k == nvars && nvars < sizeof vars / sizeof *vars) {
+                snprintf(vars[nvars].v, sizeof vars[nvars].v, "%s", v);
+                nvars++;
+            }
+            if (k < nvars) {
+                if (bad) vars[k].vuln++; else vars[k].other++;
+            }
+        }
+        free(line);
+        if (f != stdin) fclose(f);
+    }
+
+    printf("probes %lu, verdicts %lu\n", probes, verdicts);
+    printf("vulnerable %lu, other %lu, errors %lu\n", vuln, other, errs);
+    if (nvars) {
+        printf("variants:\n");
+        for (size_t k = 0; k < nvars; k++)
+            printf("  %-40s %lu vuln, %lu other\n", vars[k].v, vars[k].vuln, vars[k].other);
+    }
+    return 0;
+}
+
 static void usage(FILE *f) {
     fprintf(f,
         "brscan %s - CVE-2026-111497 detector\n\n"
         "  brscan gen [--variant crash|leak] <payload.bin>\n"
         "  brscan serve [options] [payload|-] [port] [workers]\n"
         "  brscan probe [options] <url>\n"
-        "  brscan scan <targets.txt> [-o out.jsonl] [-c n] [--rate n] [--timeout s] [--resume]\n\n"
+        "  brscan scan <targets.txt> [-o out.jsonl] [-c n] [--rate n] [--timeout s] [--resume]\n"
+        "  brscan report <serve.jsonl> [more.jsonl...]\n\n"
         "serve options:\n"
         "  --bind ADDR      listen address, default :: (dual stack)\n"
         "  --port N         port, default 8088\n"
         "  --workers N      worker threads\n"
         "  --trust-proxy    take the client ip from X-Forwarded-For\n"
-        "  --variant NAME   stage2 offset: crash (0x2800) or leak (0x28ff, default)\n\n"
+        "  --variant NAME   stage2 offset: crash (0x2800) or leak (0x28ff, default)\n"
+        "  --json-log FILE  append probe and verdict events as JSON lines\n\n"
         "probe options:\n"
-        "  --timeout MS     whole probe deadline, default 30000\n\n"
+        "  --timeout MS     whole probe deadline, default 30000\n"
+        "  --full           read to the end instead of stopping at the verdict\n\n"
         "  '-' builds the stream in memory instead of reading a file\n",
         BRSCAN_VERSION);
 }
@@ -1903,6 +2044,8 @@ int main(int argc, char **argv) {
                 probe_timeout_ms = atoi(argv[++i]);
             else if (!strncmp(argv[i], "--timeout=", 10))
                 probe_timeout_ms = atoi(argv[i] + 10);
+            else if (!strcmp(argv[i], "--full"))
+                scan_set_full(1);
             else if (argv[i][0] == '-') {
                 fprintf(stderr, "unknown option: %s\n", argv[i]);
                 return 2;
@@ -1921,13 +2064,15 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "scan"))
         return scan_main(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "report"))
+        return report_main(argc - 2, argv + 2);
     if (strcmp(argv[1], "serve")) {
         fprintf(stderr, "unknown command: %s\n", argv[1]);
         usage(stderr);
         return 2;
     }
 
-    const char *path = "-";
+    const char *path = "-", *jsonlog_path = NULL;
     int port = 8088;
     int nworkers = (int)sysconf(_SC_NPROCESSORS_ONLN);
     int port_set = 0, workers_set = 0;
@@ -1964,6 +2109,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "bad variant\n");
                 return 2;
             }
+        } else if (!strcmp(a, "--json-log") && i + 1 < argc) {
+            jsonlog_path = argv[++i];
+        } else if (!strncmp(a, "--json-log=", 11)) {
+            jsonlog_path = a + 11;
         } else if (a[0] == '-' && strcmp(a, "-")) {
             fprintf(stderr, "unknown option: %s\n", a);
             return 2;
@@ -2000,6 +2149,13 @@ int main(int argc, char **argv) {
     if (!bind_addr || !*bind_addr) {
         fprintf(stderr, "empty bind address\n");
         return 2;
+    }
+    if (jsonlog_path) {
+        jsonlog_fd = open(jsonlog_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (jsonlog_fd < 0) {
+            perror(jsonlog_path);
+            return 1;
+        }
     }
 
     if (!strcmp(path, "-")) {

@@ -92,6 +92,7 @@ struct cfg {
     int private_ok;
     int authorized;
     int dry_run;
+    int full;
     uint64_t seed;
     uint64_t cfrom, cto;
 };
@@ -140,6 +141,10 @@ static struct cfg cfg = {
     .mode = MODE_SERVERS, .outfd = -1
 };
 static struct worker *wrk;
+
+void scan_set_full(int on) {
+    cfg.full = on ? 1 : 0;
+}
 
 /* --------------------------------- utils --------------------------------- */
 
@@ -458,6 +463,47 @@ static int add_range(const char *s) {
     return 0;
 }
 
+static int add_ipv6_url(const char *addr, int port) {
+    char url[URLMAX];
+    snprintf(url, sizeof url, "http://[%s]:%u/oob?force=1", addr, port ? port : 80);
+    return add_src(SRC_URL, url, 0, 0, 80);
+}
+
+static int add_plain(const char *s) {
+    struct in6_addr a6;
+    char addr[128];
+    size_t al;
+
+    if (*s == '[') {
+        const char *rb = strchr(s, ']');
+        if (!rb) return -1;
+        al = (size_t)(rb - s - 1);
+        if (!al || al >= sizeof addr) return -1;
+        memcpy(addr, s + 1, al);
+        addr[al] = 0;
+        if (inet_pton(AF_INET6, addr, &a6) != 1) return -1;
+        int port = cfg.port ? cfg.port : 80;
+        const char *after = rb + 1;
+        if (*after == ':') {
+            char *e;
+            long p = strtol(after + 1, &e, 10);
+            if (e == after + 1 || *e || p < 1 || p > 65535) return -1;
+            port = (int)p;
+        } else if (*after) {
+            return -1;
+        }
+        return add_ipv6_url(addr, port);
+    }
+
+    if (inet_pton(AF_INET6, s, &a6) == 1)
+        return add_ipv6_url(s, cfg.port ? cfg.port : 80);
+    if (strchr(s, '/') && strchr(s, ':') && inet_pton(AF_INET6, s, &a6) != 1) {
+        say("IPv6 CIDR is not supported; list the addresses instead\n");
+        return -1;
+    }
+    return add_range(s);
+}
+
 static int add_line(const char *line) {
     char buf[URLMAX], out[URLMAX];
     snprintf(buf, sizeof buf, "%s", line);
@@ -466,7 +512,7 @@ static int add_line(const char *line) {
     char *s = buf;
     while (*s == ' ' || *s == '\t') s++;
     if (!*s) return 0;
-    if (strncasecmp(s, "http://", 7)) return add_range(s);
+    if (strncasecmp(s, "http://", 7)) return add_plain(s);
 
     s += 7;
     char host[HOSTMAX];
@@ -556,7 +602,6 @@ static void normalize_sources(void) {
             (uint64_t)all[i].hi - all[i].lo + 1;
         at += all[i].n;
     }
-    for (size_t i = 0; i < nsrc; i++) free(srcs[i].url);
     free(srcs);
     srcs = all;
     nsrc = k;
@@ -913,7 +958,8 @@ static int feed(BrotliDecoderState *st, const unsigned char *in, size_t n,
             return 1;
         }
         if (r == BROTLI_DECODER_RESULT_SUCCESS) return 1;
-        if (*decoded > VULNMIN) return 1;
+        if (!cfg.full && *decoded > VULNMIN) return 1;
+        if (cfg.full && *decoded > VULNLEN + 1000000) return 1;
         if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT && out_avail < sizeof out)
             continue;
         if (off == n) return 0;
@@ -1114,7 +1160,8 @@ static void print_result(const struct result *r, int slot) {
         esc[o] = 0;
         int n = snprintf(js, sizeof js,
             "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%d,"
-            "\"len\":%ld,\"err\":%d}\n", p.host, esc, name, ms, r->decoded, r->code);
+            "\"len\":%ld,\"err\":%d,\"full\":%d}\n",
+            p.host, esc, name, ms, r->decoded, r->code, cfg.full);
         if (n > 0 && full_write(cfg.outfd, js, (size_t)n) < 0) fatal = 1;
     }
     if (cfg.resume) rset_add(hashstr(p.url));
@@ -1182,6 +1229,7 @@ static void usage(void) {
         "  --shard k/n             counter shard k of n, 1-based\n"
         "  --seed <n>              permutation seed, must match across shards\n"
         "  --dry-run               count targets and show a sample, no probes\n"
+        "  --full                  read to the end instead of stopping at the verdict\n"
         "  --authorized            confirm you may scan the given ranges\n"
         "\n"
         "zones come from https://www.ipdeny.com/ipblocks/data/countries/\n"
@@ -1205,6 +1253,7 @@ int scan_main(int argc, char **argv) {
         if (!strcmp(a, "--include-private")) { cfg.private_ok = 1; continue; }
         if (!strcmp(a, "--authorized")) { cfg.authorized = 1; continue; }
         if (!strcmp(a, "--dry-run")) { cfg.dry_run = 1; continue; }
+        if (!strcmp(a, "--full")) { cfg.full = 1; continue; }
 
         if (!strcmp(a, "--mode")) {
             if (++i >= argc) { say("--mode needs a value\n"); return 2; }

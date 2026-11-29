@@ -61,6 +61,7 @@ The byte layout and the 5098 / 5119 / 8391286 split are explained in
     ./brscan serve 8088                 # build in memory, no file
     ./brscan serve - 8088 4             # same, explicitly
     ./brscan serve --bind 0.0.0.0 --port 8088 --workers 4
+    ./brscan serve --port 8088 --json-log serve.jsonl
 
 positional arguments are `[payload|-] [port] [workers]`. A bare number in the
 first position is taken as the port. `--variant crash|leak` selects the stage2
@@ -73,6 +74,11 @@ The listener is dual-stack (`::`, `IPV6_V6ONLY=0`) by default. Use `--bind` to
 restrict it to one address. `--trust-proxy` makes the server take the client IP
 from `X-Forwarded-For` or `CF-Connecting-IP`; only enable it behind a proxy you
 control, otherwise the header is just another thing a client can forge.
+
+`--json-log FILE` appends probe and verdict events as JSON lines with a Unix
+millisecond timestamp, client IP, variant, decoded length, elapsed time and
+error flag. `brscan report serve.jsonl` turns that file into a short summary
+broken down by variant. The plain-text log stays unchanged.
 
 Workers share the port through `SO_REUSEPORT`, each with its own epoll, its own
 client pool and its own timerfd queue for the pauses. The pool grows in chunks of
@@ -116,7 +122,8 @@ instead of 23, and the verdict arrives without waiting for the end of the stream
 The page asks before it starts. `/brscan.js` exposes `window.brscan.run()` and
 does nothing on load unless the script tag has `data-auto="1"`. Query parameters
 of the embedding page are forwarded to `/oob`, so `hold=` and `tail=` can be
-varied without a rebuild.
+varied without a rebuild. `?full=1` makes the page read to the end with a
+12 MB cap instead of stopping at 6 KB.
 
 For a real device, take a USB backup first and follow
 [docs/DEVICE.md](docs/DEVICE.md) (Russian:
@@ -126,8 +133,10 @@ For a real device, take a USB backup first and follow
 
     ./brscan probe http://127.0.0.1:8088/oob?force=1
     ./brscan probe --timeout 10000 http://host:8088/oob?force=1
+    ./brscan probe --full http://host:8088/oob?force=1
 
-fetches the stream and decodes it with the local libbrotli. A patched build
+fetches the stream and decodes it with the local libbrotli. `--full` keeps
+reading after the verdict and records the final length in the scan jsonl. A patched build
 prints `5098`, `brotli code -17` and `patched`. 1.2.0 dies inside the decoder
 instead; a SIGSEGV handler on an alternate stack reports how far it got and exits
 0, so an old build is a normal result and not a crash of brscan. A crash before
@@ -152,6 +161,7 @@ and decoded output is capped at 16 MB. Exit codes:
     ./brscan scan --country RU,DE --authorized --rate 20 -c 64
     ./brscan scan --mode clients
     ./brscan scan --mode services
+    ./brscan scan --full targets.txt -o out.jsonl
 
 `scan` has three modes. `servers` (the default) probes endpoints that serve the
 brotli stream; it needs a target list or `--country`/`--world`. `clients` is for
@@ -173,7 +183,10 @@ seeded random order, so `--shard k/n --seed S` gives disjoint sets on several
 machines; every shard must use the same seed. `--rate` limits target starts per
 second across the whole pool. Verdicts are `vuln`, `patched` and `error`.
 `--resume` skips hosts already in the jsonl and adds new ones as they finish.
-Mass scans require `--authorized`. Details in [docs/SCAN.md](docs/SCAN.md).
+`--full` reads past the verdict and adds `"full":1` to each line. Bracketed IPv6
+addresses work as target lines. Mass scans require `--authorized`. Details in
+[docs/SCAN.md](docs/SCAN.md). Censys and Shodan exports can be converted with
+`python3 tools/candidates.py censys|shodan export.json > targets.txt`.
 
 ## numbers
 

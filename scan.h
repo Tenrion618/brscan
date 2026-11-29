@@ -9,5 +9,6 @@
 #endif
 
 int scan_main(int argc, char **argv);
+void scan_set_full(int on);
 
 #endif

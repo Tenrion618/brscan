@@ -1,6 +1,6 @@
 # changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (29 November 2026)
 
 - scan: replace fork-per-target with long-lived workers connected by
   `SOCK_SEQPACKET`; results are written by the parent, so a crashed decoder
@@ -26,10 +26,17 @@
 - serve: `hold=` and `tail=` query parameters vary the stage pause, the page
   forwards its query string, and verdict logs carry the variant, elapsed time
   and report errors
+- serve: `--json-log FILE` writes probe and verdict events as JSON lines, and
+  `report FILE` summarizes them by variant
+- probe/scan: `--full` keeps decoding past the verdict, records the final
+  length and adds `full=1` to scan output
+- scan: bracketed IPv6 addresses as single targets; overlapping URLs and ranges
+  no longer double-free their source entries
+- tools: `candidates.py` converts Censys and Shodan exports into target lists
 - docs: English and Russian scan guides with speed numbers and a ZMap/masscan
   pipeline
-- docs: device testing guide with a USB backup, timing matrix and recovery
-  steps
+- docs: device testing guide with a USB backup, timing matrix, negative
+  control and recovery steps
 - docs: trigger analysis with the unchecked status, stage2 byte layout and the
   boundary between the write, the read and the unproven claims
 

@@ -22,6 +22,10 @@ brscan \- detector for CVE-2026-111497
 .B brscan
 .I scan
 .RI [ targets.txt | options ]
+.br
+.B brscan
+.I report
+.RI [ serve.jsonl ...]
 .SH DESCRIPTION
 .B brscan
 serves a 23 MB brotli stream and reads the length of the decoded body. A
@@ -52,7 +56,14 @@ probes endpoints,
 prints a link and steps for browser/device testing, and
 .B services
 prints PoC links and explains why a remote decoder cannot be judged.
-A target is a URL, an IPv4 address, a CIDR block or an address range.
+A target is a URL, an IPv4 address, a CIDR block or an address range;
+bracketed IPv6 addresses work as single targets.
+.TP
+.B report \fIserve.jsonl\fR [more...]
+Summarize the JSON log written by
+.BR serve .
+Reads stdin when the file is
+.BR \- .
 .SH SERVE OPTIONS
 .TP
 .B \-\-bind \fIaddr\fR
@@ -77,6 +88,10 @@ is 0x28ff (default). It must match the payload;
 .B gen
 writes either variant.
 .TP
+.B \-\-json\-log \fIfile\fR
+Append probe and verdict events as JSON lines: timestamp, client IP, variant,
+decoded length, elapsed time and error flag.
+.TP
 .B \-\-trust\-proxy
 Take the client address from
 .B X\-Forwarded\-For
@@ -87,6 +102,9 @@ Only behind a proxy you control.
 .TP
 .B \-\-timeout \fIms\fR
 Whole probe deadline in milliseconds, default 30000.
+.TP
+.B \-\-full
+Read past the verdict and print the final decoded length.
 .SH SCAN OPTIONS
 .TP
 .B \-\-mode \fImode\fR
@@ -144,6 +162,11 @@ Run shard k of n, 1-based. Shards are disjoint for the same seed.
 .B \-\-seed \fIn\fR
 Permutation seed. Use the same seed on every shard.
 .TP
+.B \-\-full
+Read past the verdict and record
+.B "full=1"
+in each JSON line.
+.TP
 .B \-\-dry\-run
 Count targets and print a sample without probing.
 .TP
@@ -200,6 +223,9 @@ brscan probe http://127.0.0.1:8088/oob?force=1
 brscan scan open.txt --port 8088 -c 256 --rate 1000 --authorized
 brscan scan --country RU,DE --authorized --dry-run
 brscan scan --mode clients
+brscan serve --port 8088 --json-log serve.jsonl
+brscan report serve.jsonl
+python3 tools/candidates.py censys hosts.json > targets.txt
 .fi
 .SH SEE ALSO
 .BR curl (1),

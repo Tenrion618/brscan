@@ -17,13 +17,15 @@ PoCs. Both fallback modes exit 0 and make no connections.
 ## targets
 
     ./brscan scan targets.txt -o out.jsonl -c 64 --rate 50 --timeout 10
+    ./brscan scan --full targets.txt -o out.jsonl
     ./brscan scan --country RU,DE --authorized --rate 20 -c 64
     ./brscan scan --world --authorized --exclude bad.txt -c 64
 
 One target per line: `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`,
-`host:port`, or `http://host:port/path`. Scheme and path are ignored for range
-entries. `#` and blank lines are skipped. Overlapping ranges are merged before
-the run so one address never costs two 23 MB probes.
+`host:port`, `[2001:db8::1]:port`, or `http://[2001:db8::1]:port/path`. Scheme
+and path are ignored for range entries; IPv6 CIDRs are not supported, list the
+addresses instead. `#` and blank lines are skipped. Overlapping ranges are
+merged before the run so one address never costs two 23 MB probes.
 
 Ranges are not materialized: `struct src` holds `[lo,hi]` and the counter is
 mapped to an address at dispatch time. A `/8` costs one entry, not 16M. The
@@ -58,6 +60,17 @@ stateful HTTP probe can. Keep their rate below what the target networks can
 absorb, set a contactable rDNS/WHOIS and a `security.txt`, and use
 `--shard k/n --seed S` when one host is not enough. Shodan and Censys can also
 supply candidate hosts, but their APIs are rate-limited and need a key.
+
+`tools/candidates.py` converts an existing Censys or Shodan export into that
+target list. It makes no API calls and needs only Python 3:
+
+    python3 tools/candidates.py censys hosts.json > targets.txt
+    python3 tools/candidates.py shodan -o targets.txt matches.json
+
+Censys reads `result.hosts[].ip` and `services[].port`; Shodan reads
+`matches[].ip_str` and `port`. A bare list of records and a `hits` array work
+too. Addresses are validated, duplicates are dropped, and IPv6 is bracketed.
+Filter the export to the ports you are authorized to probe before the scan.
 
 ## ordering and shards
 
@@ -105,6 +118,11 @@ they arrive. The set stores only 64-bit hashes, about 16 bytes per URL at load
 factor 0.5, so a ten-million-line resume file stays under 200 MB. Hash
 collisions are possible in theory and are treated as already-scanned.
 
+By default the decoder stops as soon as the verdict is clear. `--full` keeps
+reading to the end with a 9,391,286-byte cap, so a vulnerable endpoint reports
+the full 8,391,286 bytes instead of a partial length. Every line then carries
+`"full":1`. `probe --full` does the same for one URL and prints the final length.
+
 ## limits
 
 - 23 MB per live endpoint is irreducible. The switch sits at the end of stage1,
@@ -115,7 +133,8 @@ collisions are possible in theory and are treated as already-scanned.
   accordingly.
 - DNS is bounded by `--timeout` only after resolution. Numeric targets use
   `AI_NUMERICHOST` and never hit a resolver.
-- IPv4 only for ranges. Bracketed IPv6 URLs with a port are parsed correctly.
+- IPv4 only for ranges. Bracketed IPv6 addresses work as single targets,
+  with or without an explicit port.
 - Output writes are not retried on ENOSPC; a full disk stops the run.
 
 Русская версия: [SCAN.ru.md](SCAN.ru.md).
