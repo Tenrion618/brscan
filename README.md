@@ -61,6 +61,7 @@ The byte layout and the 5098 / 5119 / 8391286 split are explained in
     ./brscan serve 8088                 # build in memory, no file
     ./brscan serve - 8088 4             # same, explicitly
     ./brscan serve --bind 0.0.0.0 --port 8088 --workers 4
+    ./brscan serve --lan --port 8088    # 0.0.0.0 plus the LAN links
     ./brscan serve --port 8088 --json-log serve.jsonl
 
 positional arguments are `[payload|-] [port] [workers]`. A bare number in the
@@ -71,9 +72,13 @@ payload; `gen --variant` writes either file. `-` builds the stream into a sealed
 read into memory at startup anyway, memfd only removes the file from the picture.
 
 The listener is dual-stack (`::`, `IPV6_V6ONLY=0`) by default. Use `--bind` to
-restrict it to one address. `--trust-proxy` makes the server take the client IP
-from `X-Forwarded-For` or `CF-Connecting-IP`; only enable it behind a proxy you
-control, otherwise the header is just another thing a client can forge.
+restrict it to one address; `--lan` is shorthand for `--bind 0.0.0.0` and prints
+the interface addresses to open on a phone. `--hold` and `--tail` set the default
+stage and tail pauses in milliseconds (40 and 20), so a proxy that coalesces the
+two stages can be tested without editing query strings. `--trust-proxy` makes
+the server take the client IP from `X-Forwarded-For` or `CF-Connecting-IP`; only
+enable it behind a proxy you control, otherwise the header is just another thing
+a client can forge.
 
 `--json-log FILE` appends probe and verdict events as JSON lines with a Unix
 millisecond timestamp, client IP, variant, decoded length, elapsed time and
@@ -95,6 +100,7 @@ the accept loop alive at `EMFILE`.
 | `/report?len=N` | clients send the length here, it lands in the log |
 | `/brscan.js` | drop-in snippet, opt-in via `data-auto="1"` |
 | `/stats` | counters |
+| `/healthz` | JSON health check: version, payload size, probes, connections, uptime |
 | `/` | page with a "Run probe" button |
 
 by hand (curl speaks br):
@@ -112,8 +118,10 @@ minute per IP; above that the server answers 429.
 
 The UA filter only screens clients that look like a patched iPhone. A known
 patched `iPhone OS` UA gets 204; Android, desktop browsers, curl and unknown UAs
-are probed. Dedupe by IP and UA is what keeps a page reload from pulling the
-stream again.
+are probed. The filter probes 27.0–27.3, except 27.2.1 and newer 27.2 patch
+levels; skips 27.4+, 26.7.3+ and 15.8.3+; and probes every other build. 27.3
+stays enabled because beta 1 is still vulnerable. Dedupe by IP and UA is what
+keeps a page reload from pulling the stream again.
 
 The page and `/brscan.js` stop pulling at 6 KB and keep what they got: a patched
 decoder never gets past 5172 bytes, so anything above that already means the
@@ -170,9 +178,11 @@ prints the link and the steps instead of pretending to scan them. `services`
 explains why a third-party decoder cannot be judged from outside and points at
 the local PoCs. If a mode cannot scan, it says so and gives a link.
 
-A target line is `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`, `host:port`, or
-an `http://` URL. `#` and empty lines are ignored. Ranges stay compact: one
-entry holds 2^32 addresses, and overlapping ranges are merged before the run.
+A target line is `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`, `host`,
+`host:port`, or an `http://` URL. Hostnames are resolved on the scanner, so
+`example.com:8088` works without turning it into a URL first. `#` and empty
+lines are ignored. Ranges stay compact: one entry holds 2^32 addresses, and
+overlapping ranges are merged before the run.
 Private and reserved ranges are dropped for `--country`/`--world` unless
 `--include-private` is set. Country zones come from ipdeny and are cached under
 `$HOME/.cache/brscan/zones`; `curl` and `tar` are needed to fetch them.

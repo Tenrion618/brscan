@@ -1,5 +1,13 @@
 # changelog
 
+## unreleased
+
+- serve: `/healthz`, `--lan`, startup links and `--hold`/`--tail` defaults
+- serve: the UA filter follows 27.2.1, 26.7.3 and 15.8.3; 27.3 beta stays probed
+- scan: a vulnerable verdict needs the full read length, hostnames work as
+  targets, and JSONL escapes control characters
+- probe/scan: decoder loops stop when the library makes no progress
+
 ## 0.3.0 (29 November 2026)
 
 - scan: replace fork-per-target with long-lived workers connected by

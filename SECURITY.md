@@ -12,7 +12,7 @@ version, the platform, the libbrotli version and a reproducer if you have one.
 ## scope
 
 - the HTTP server, the probe and the payload generator in this repository
-- the default routes `/oob`, `/report`, `/brscan.js`, `/stats` and `/`
+- the default routes `/oob`, `/report`, `/brscan.js`, `/stats`, `/healthz` and `/`
 - the build and deployment files
 
 The CVE itself is upstream: report decoder bugs to the Brotli project. Apple

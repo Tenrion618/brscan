@@ -24,14 +24,16 @@ this repository changes the installed OS.
 
 Start the server on an address the device can reach:
 
-    ./brscan serve --bind 0.0.0.0 --port 8088 --workers 2
+    ./brscan serve --lan --port 8088 --workers 2
 
-On the device open `http://<host-ip>:8088/` in Safari and tap **Run probe**.
-The page reads at most 6 KB of decoded output, cancels the stream and reports
-the length back to the server. Watch it live:
+`--lan` binds `0.0.0.0` and the startup log prints the interface addresses to
+open. On the device open `http://<host-ip>:8088/` in Safari and tap **Run
+probe**. The page reads at most 6 KB of decoded output, cancels the stream and
+reports the length back to the server. Watch it live:
 
     tail -f brscan.log
     curl -s http://<host-ip>:8088/stats
+    curl -s http://<host-ip>:8088/healthz
 
 Expected lines:
 

@@ -21,11 +21,12 @@ PoCs. Both fallback modes exit 0 and make no connections.
     ./brscan scan --country RU,DE --authorized --rate 20 -c 64
     ./brscan scan --world --authorized --exclude bad.txt -c 64
 
-One target per line: `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`,
-`host:port`, `[2001:db8::1]:port`, or `http://[2001:db8::1]:port/path`. Scheme
-and path are ignored for range entries; IPv6 CIDRs are not supported, list the
-addresses instead. `#` and blank lines are skipped. Overlapping ranges are
-merged before the run so one address never costs two 23 MB probes.
+One target per line: `1.2.3.4`, `1.2.3.0/24`, `10.0.0.1-10.0.3.255`, `host`,
+`host:port`, `[2001:db8::1]:port`, or `http://[2001:db8::1]:port/path`.
+Scheme and path are ignored for range entries; IPv6 CIDRs are not supported,
+list the addresses instead. Hostnames are resolved by the scanner; a bare name
+uses `--port` (80 by default). `#` and blank lines are skipped. Overlapping
+ranges are merged before the run so one address never costs two 23 MB probes.
 
 Ranges are not materialized: `struct src` holds `[lo,hi]` and the counter is
 mapped to an address at dispatch time. A `/8` costs one entry, not 16M. The
@@ -108,7 +109,7 @@ that the owner can reach you.
 
 | verdict | condition |
 |---|---|
-| `vuln` | decoded more than 4,195,643 bytes, or the worker died after 5,000 decoded bytes |
+| `vuln` | decoded at least 8,387,190 bytes (the full read minus 4 KB), or the worker died after 5,000 decoded bytes |
 | `patched` | block-switch error (-17), or a clean end at 5,098 ± 64 bytes |
 | `error` | connect/read/protocol failure, or anything outside those windows |
 
@@ -132,7 +133,7 @@ the full 8,391,286 bytes instead of a partial length. Every line then carries
 - `MAXCONC` is 4096 workers. Each one keeps a 128 KB buffer, so size the host
   accordingly.
 - DNS is bounded by `--timeout` only after resolution. Numeric targets use
-  `AI_NUMERICHOST` and never hit a resolver.
+  `AI_NUMERICHOST` and never hit a resolver; hostname targets do resolve.
 - IPv4 only for ranges. Bracketed IPv6 addresses work as single targets,
   with or without an explicit port.
 - Output writes are not retried on ENOSPC; a full disk stops the run.
