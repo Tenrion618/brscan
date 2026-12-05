@@ -60,6 +60,7 @@
 #define INBUF_SZ         2048
 #define OUTBUF_SZ        2048
 #define VULNLEN          8391286
+#define VULNTOL          4096
 // a patched decoder never gets past 5172 bytes, so anything above that already
 // means the switch was accepted; the browser side stops pulling at EARLY
 #define EARLY            6000
@@ -68,10 +69,10 @@
 #define CRASH_MIN        5000
 #define TAILMS           20
 #define ERR_BLOCK_SWITCH (-17)
+#define ERR_STALL        (-100)
 #define DEFAULT_PAYLOAD_LEN 23068820
 #define PROBE_TIMEOUT_MS 30000
 #define MAX_OUTPUT       (16u * 1024 * 1024)
-#define BRSCAN_VERSION   "0.3.0"
 
 enum {
     ST_FREE = 0,
@@ -1524,7 +1525,8 @@ static void feed(BrotliDecoderState *st, const uint8_t *in, size_t n,
     if (n == 0 || *dec_err != 0 || *limit_hit) return;
 
     uint8_t out[65536];
-    size_t off = 0;
+    size_t off = 0, prev_off = (size_t)-1;
+    int stalled = 0;
     BrotliDecoderResult r = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
 
     while (!*dec_err && (off < n || r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)) {
@@ -1536,6 +1538,16 @@ static void feed(BrotliDecoderState *st, const uint8_t *in, size_t n,
         r = BrotliDecoderDecompressStream(st, &in_avail, &in_ptr,
                                           &out_avail, &out_ptr, NULL);
         off = n - in_avail;
+        if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT &&
+            out_avail == sizeof out && off == prev_off) {
+            if (++stalled > 8) {
+                *dec_err = ERR_STALL;
+                return;
+            }
+        } else {
+            stalled = 0;
+        }
+        prev_off = off;
         *total += sizeof out - out_avail;
         __atomic_store_n(&decoded_so_far, *total, __ATOMIC_RELAXED);
         if (*total > MAX_OUTPUT) {
@@ -1921,7 +1933,7 @@ static int check_url(const char *url) {
     }
 
     printf("decoded %zu", total);
-    if (dec_err < 0) {
+    if (dec_err < 0 && dec_err != ERR_STALL) {
         printf(", brotli code %d (%s)", dec_err,
                BrotliDecoderErrorString((BrotliDecoderErrorCode)dec_err));
     }
@@ -1931,9 +1943,13 @@ static int check_url(const char *url) {
         printf("=> patched, block switch rejected\n");
         return 1;
     }
-    if (total > VULNLEN / 2) {
+    if (total >= (size_t)VULNLEN - VULNTOL) {
         printf("=> vulnerable, body length gave it away\n");
         return 0;
+    }
+    if (dec_err == ERR_STALL) {
+        printf("=> error, decoder made no progress\n");
+        return 3;
     }
     printf("=> not our stream\n");
     return 1;

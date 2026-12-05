@@ -9,7 +9,8 @@
  * process, so a vulnerable stream that walks off the ring buffer kills one
  * worker and the parent respawns it. The verdict is the decoded length: a
  * patched decoder stops at 5 098 with code -17, a vulnerable one dies around
- * there, and a leak past 4 195 643 bytes is enough on its own.
+ * there, and a leak that reaches the full 8 391 286-byte read is enough on its
+ * own.
  *
  *   brscan scan targets.txt [-o f.jsonl] [--resume] [--rate n] [-c n]
  *   brscan scan --country RU,DE [--world] [--exclude f] [--rate n]
@@ -51,9 +52,12 @@
 #define MAXCONC    4096
 #define DEFTIMEOUT 10
 #define VULNLEN    8391286L
-#define VULNMIN    (VULNLEN / 2)
+#define VULNTOL    4096L
+#define VULNMIN    (VULNLEN - VULNTOL)
 #define PATCHED    5098L
 #define PATCHTOL   64L
+#define CRASH_MIN  5000L
+#define ERR_STALL  (-100)
 #define REPORTMS   2000
 #define URLMAX     2048
 #define HOSTMAX    300
@@ -469,6 +473,55 @@ static int add_ipv6_url(const char *addr, int port) {
     return add_src(SRC_URL, url, 0, 0, 80);
 }
 
+static int hostname_ok(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 253) return 0;
+
+    size_t label = 0;
+    int alpha = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '.') {
+            if (!label || s[i - 1] == '-') return 0;
+            label = 0;
+            continue;
+        }
+        if (ch == '-') {
+            if (!label) return 0;
+            label++;
+            continue;
+        }
+        if (!isalnum(ch)) return 0;
+        if (isalpha(ch)) alpha = 1;
+        if (++label > 63) return 0;
+    }
+    if (!label || s[n - 1] == '-') return 0;
+    return alpha;
+}
+
+static int add_host(const char *s) {
+    char host[256], url[URLMAX];
+    size_t hl = strlen(s);
+    int port = cfg.port ? cfg.port : 80;
+
+    const char *colon = strrchr(s, ':');
+    if (colon) {
+        if (strchr(s, ':') != colon) return -1;
+        char *end = NULL;
+        long p = strtol(colon + 1, &end, 10);
+        if (end == colon + 1 || *end || p < 1 || p > 65535) return -1;
+        port = (int)p;
+        hl = (size_t)(colon - s);
+    }
+    if (!hl || hl >= sizeof host) return -1;
+    memcpy(host, s, hl);
+    host[hl] = 0;
+    if (!hostname_ok(host)) return -1;
+
+    snprintf(url, sizeof url, "http://%s:%d/oob?force=1", host, port);
+    return add_src(SRC_URL, url, 0, 0, 80);
+}
+
 static int add_plain(const char *s) {
     struct in6_addr a6;
     char addr[128];
@@ -501,7 +554,8 @@ static int add_plain(const char *s) {
         say("IPv6 CIDR is not supported; list the addresses instead\n");
         return -1;
     }
-    return add_range(s);
+    if (add_range(s) == 0) return 0;
+    return add_host(s);
 }
 
 static int add_line(const char *line) {
@@ -844,7 +898,7 @@ static void on_crash(int sig) {
     (void)sig;
     if (!g_cur) _exit(1);
     g_cur->decoded = leaked;
-    g_cur->verdict = leaked < 5000 ? V_ERR : V_VULN;
+    g_cur->verdict = leaked < CRASH_MIN ? V_ERR : V_VULN;
     g_cur->code = 0;
     send_result();
     _exit(0);
@@ -943,7 +997,8 @@ static int read_line(struct in *in, char *out, size_t cap) {
 static int feed(BrotliDecoderState *st, const unsigned char *in, size_t n,
                 long *decoded, int *code) {
     static unsigned char out[65536];
-    size_t off = 0;
+    size_t off = 0, prev_off = (size_t)-1;
+    int stalled = 0;
     for (;;) {
         size_t in_avail = n - off, out_avail = sizeof out;
         const unsigned char *ip = in + off;
@@ -951,6 +1006,16 @@ static int feed(BrotliDecoderState *st, const unsigned char *in, size_t n,
         BrotliDecoderResult r = BrotliDecoderDecompressStream(
             st, &in_avail, &ip, &out_avail, &op, NULL);
         off = n - in_avail;
+        if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT &&
+            out_avail == sizeof out && off == prev_off) {
+            if (++stalled > 8) {
+                *code = ERR_STALL;
+                return 1;
+            }
+        } else {
+            stalled = 0;
+        }
+        prev_off = off;
         *decoded += (long)(sizeof out - out_avail);
         leaked = *decoded;
         if (r == BROTLI_DECODER_RESULT_ERROR) {
@@ -958,7 +1023,7 @@ static int feed(BrotliDecoderState *st, const unsigned char *in, size_t n,
             return 1;
         }
         if (r == BROTLI_DECODER_RESULT_SUCCESS) return 1;
-        if (!cfg.full && *decoded > VULNMIN) return 1;
+        if (!cfg.full && *decoded >= VULNMIN) return 1;
         if (cfg.full && *decoded > VULNLEN + 1000000) return 1;
         if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT && out_avail < sizeof out)
             continue;
@@ -1025,9 +1090,9 @@ static void probe_one(const struct probe *p, struct result *r) {
     const char *slash = strchr(p->url + 7, '/');
     snprintf(path, sizeof path, "%s", slash ? slash : "/oob?force=1");
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: brscan/0.2 (%s)\r\n"
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: brscan/%s (%s)\r\n"
         "Accept-Encoding: br\r\nConnection: close\r\n\r\n",
-        path, p->host, cfg.contact ? cfg.contact : "no-contact");
+        path, p->host, BRSCAN_VERSION, cfg.contact ? cfg.contact : "no-contact");
     if (rl <= 0 || (size_t)rl >= sizeof req) { why = "request"; goto done; }
 
     int fd = dial(p->target, p->port, dl);
@@ -1056,9 +1121,10 @@ static void probe_one(const struct probe *p, struct result *r) {
     if (read_body(&in, st, chunked, clen, &r->decoded, &r->code)) why = "body";
     close(fd);
 
-    if (r->decoded > VULNMIN) r->verdict = V_VULN;
+    if (r->decoded >= VULNMIN) r->verdict = V_VULN;
     else if (r->code == BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH ||
-             (r->decoded >= PATCHED - PATCHTOL && r->decoded <= PATCHED + PATCHTOL))
+             (r->code == 0 &&
+              r->decoded >= PATCHED - PATCHTOL && r->decoded <= PATCHED + PATCHTOL))
         r->verdict = V_PATCH;
 done:
     if (getenv("BRSCAN_DEBUG") && r->verdict == V_ERR)
@@ -1141,6 +1207,31 @@ static void free_all(void) {
     rtab = NULL;
 }
 
+static void json_escape(const char *s, char *out, size_t cap) {
+    size_t o = 0;
+    for (; *s && o + 7 < cap; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)ch;
+        } else if (ch == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (ch == '\r') {
+            out[o++] = '\\';
+            out[o++] = 'r';
+        } else if (ch == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (ch < 0x20) {
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", (unsigned)ch);
+        } else {
+            out[o++] = (char)ch;
+        }
+    }
+    out[o] = 0;
+}
+
 static void print_result(const struct result *r, int slot) {
     struct probe p;
     build(r->idx, &p);
@@ -1150,19 +1241,15 @@ static void print_result(const struct result *r, int slot) {
     say("%s %s %d\n", p.host, name, ms);
 
     if (cfg.outfd > 0) {
-        char js[2 * URLMAX + 512], esc[2 * URLMAX];
-        size_t o = 0;
-        for (const char *q = p.url; *q && o + 3 < sizeof esc; q++) {
-            if (*q == '"' || *q == '\\') esc[o++] = '\\';
-            if (*q == '/') esc[o++] = '\\';
-            esc[o++] = *q;
-        }
-        esc[o] = 0;
+        char js[4 * URLMAX + 512], esc[3 * URLMAX], ehost[2 * HOSTMAX];
+        json_escape(p.url, esc, sizeof esc);
+        json_escape(p.host, ehost, sizeof ehost);
         int n = snprintf(js, sizeof js,
             "{\"host\":\"%s\",\"url\":\"%s\",\"verdict\":\"%s\",\"ms\":%d,"
             "\"len\":%ld,\"err\":%d,\"full\":%d}\n",
-            p.host, esc, name, ms, r->decoded, r->code, cfg.full);
-        if (n > 0 && full_write(cfg.outfd, js, (size_t)n) < 0) fatal = 1;
+            ehost, esc, name, ms, r->decoded, r->code, cfg.full);
+        if (n > 0 && (size_t)n < sizeof js &&
+            full_write(cfg.outfd, js, (size_t)n) < 0) fatal = 1;
     }
     if (cfg.resume) rset_add(hashstr(p.url));
 

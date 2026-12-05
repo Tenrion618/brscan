@@ -73,9 +73,10 @@ curl -s --compressed "http://127.0.0.1:$port/oob?force=1" -o "$tmp/body" || true
 body=$(wc -c < "$tmp/body")
 [ "$body" = 5098 ] || [ "$body" -gt 1000000 ] || fail "decoded body $body"
 
-printf '127.0.0.1:%s\n' "$port" >"$tmp/targets"
+printf '127.0.0.1:%s\nlocalhost:%s\n' "$port" "$port" >"$tmp/targets"
 ./brscan scan "$tmp/targets" -c 1 --timeout 15 -o "$tmp/out.jsonl" \
     >/dev/null 2>&1 || fail "scan"
 grep -Eq '"verdict":"(patched|vuln)"' "$tmp/out.jsonl" || fail "scan verdict"
+grep -q '"host":"localhost' "$tmp/out.jsonl" || fail "scan hostname"
 
 echo "ok"
