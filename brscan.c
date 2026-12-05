@@ -660,9 +660,26 @@ static int worth_probing(const char *ua) {
     const char *p = strstr(ua, "OS ");
     int maj = 0, min = 0, pat = 0;
     if (!p || sscanf(p + 3, "%d_%d_%d", &maj, &min, &pat) < 2) return 1;
-    if (maj != 27) return maj < 27;
-    if (min != 2) return min < 2;
-    return pat < 1;
+
+    // 27.2.1, 26.7.3 and 15.8.3 are the fixed builds. 27.3 beta 1 is still
+    // vulnerable, so that branch stays unfiltered until the release ships.
+    if (maj == 27) {
+        if (min > 3) return 0;
+        if (min == 3) return 1;
+        if (min == 2) return pat < 1;
+        return 1;
+    }
+    if (maj == 26) {
+        if (min > 7) return 0;
+        if (min == 7) return pat < 3;
+        return 1;
+    }
+    if (maj == 15) {
+        if (min > 8) return 0;
+        if (min == 8) return pat < 3;
+        return 1;
+    }
+    return 1;
 }
 
 static int query_ms(const char *q, size_t qlen, const char *key, size_t klen,
