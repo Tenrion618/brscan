@@ -59,6 +59,7 @@ done
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/brscan.js")" = 200 ] ||
     fail "brscan.js"
 curl -s "http://127.0.0.1:$port/stats" | grep -q '"probes"' || fail "stats"
+curl -s "http://127.0.0.1:$port/healthz" | grep -q '"ok":true' || fail "healthz"
 
 set +e
 out=$(./brscan probe --timeout 15000 "http://127.0.0.1:$port/oob?force=1" 2>&1)
